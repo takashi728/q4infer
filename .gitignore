@@ -12,3 +12,5 @@ CMakeUserPresets.json
 __pycache__/
 *.pyc
 compile_commands.json
+
+.q4pi/

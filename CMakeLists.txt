@@ -57,3 +57,9 @@ set_tests_properties(property_external property_pi PROPERTIES FIXTURES_REQUIRED 
 if(EXISTS "${PI_ADAPTER}")
   set_tests_properties(property_pi PROPERTIES ENVIRONMENT "Q4INFER_PI_ADAPTER=${PI_ADAPTER}")
 endif()
+
+find_program(NODE_EXECUTABLE node REQUIRED)
+add_test(NAME q4pi_unit COMMAND "${NODE_EXECUTABLE}" --test "${PROJECT_SOURCE_DIR}/q4pi/tests/test_q4pi.mjs")
+add_test(NAME q4pi_live COMMAND q4infer_pi_sse $<TARGET_FILE:q4infer>
+  "${fixtures}/protocol/mini-00002-of-00002.gguf" "${NODE_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/q4pi/tests/live.mjs")
+set_tests_properties(q4pi_live PROPERTIES FIXTURES_REQUIRED mini_model TIMEOUT 60)

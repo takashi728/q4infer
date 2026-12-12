@@ -1,0 +1,93 @@
+#!/usr/bin/env node
+import { parseArgs } from "node:util";
+
+const help = `q4pi [--task TEXT] [--json] [--regime eocc|sac|fha] [--threshold TOKENS]
+     [--verify COMMAND] [--url http://127.0.0.1:8080/v1] [--root DIR]
+     [--max-turns N] [--max-tokens N]
+
+With no task, enter a conversation in the current workspace. Type /exit to quit.
+--json emits one JSON event per line. --verify runs after edit and write.
+`;
+try {
+  const { values: v } = parseArgs({
+    options: {
+      help: { type: "boolean", short: "h" },
+      json: { type: "boolean" },
+      task: { type: "string" },
+      root: { type: "string" },
+      regime: { type: "string", default: "eocc" },
+      threshold: { type: "string", default: "10000" },
+      verify: { type: "string" },
+      url: { type: "string", default: process.env.Q4INFER_URL || "http://127.0.0.1:8080/v1" },
+      "max-turns": { type: "string", default: "24" },
+      "max-tokens": { type: "string", default: "1536" },
+    },
+  });
+  if (v.help) console.log(help);
+  else {
+    const positive = (s) => {
+      const n = Number(s);
+      if (!Number.isSafeInteger(n) || n < 1) throw new Error("expected positive integer: " + s);
+      return n;
+    };
+    const { Agent } = await import("../src/agent.mjs"),
+      { Client } = await import("../src/client.mjs");
+    let agent;
+    const emit = (e) => {
+      if (v.json) {
+        process.stdout.write(JSON.stringify(e) + "\n");
+        return;
+      }
+      if (e.type === "delta" && e.kind === "action" && e.delta.content) process.stdout.write(e.delta.content);
+      if (e.type === "tool") console.error(`\n[${e.name} · record ${e.id}] ${e.preview}`);
+      if (e.type === "stats")
+        console.error(
+          `\n[${e.regime}/${e.reasoning_effort} · ${e.tok_per_sec.toFixed(1)} tok/s · accept ${e.verified ? ((100 * e.accepted) / e.verified).toFixed(1) + "%" : "—"} · cached ${e.cached_tokens} · ctx ${e.context_used}/${e.context_capacity} · ${e.wall_seconds.toFixed(1)}s]`,
+        );
+    };
+    const run = async (task) => {
+      if (!task.trim()) return;
+      if (!agent)
+        agent = new Agent({
+          root: v.root,
+          goal: task,
+          regime: v.regime,
+          threshold: positive(v.threshold),
+          maxTokens: positive(v["max-tokens"]),
+          verify: v.verify,
+          client: new Client(v.url),
+          onEvent: emit,
+        });
+      else agent.followup(task);
+      const content = await agent.run(positive(v["max-turns"]));
+      if (v.json) emit({ type: "final", content });
+      else console.log();
+    };
+    try {
+      if (v.task !== undefined) await run(v.task);
+      else {
+        const { createInterface } = await import("node:readline");
+        const rl = createInterface({
+          input: process.stdin,
+          output: v.json ? undefined : process.stdout,
+          prompt: "q4pi> ",
+        });
+        try {
+          if (!v.json) rl.prompt();
+          for await (const line of rl) {
+            if (line.trim() === "/exit") break;
+            await run(line);
+            if (!v.json) rl.prompt();
+          }
+        } finally {
+          rl.close();
+        }
+      }
+    } finally {
+      await agent?.close();
+    }
+  }
+} catch (e) {
+  console.error(e.message);
+  process.exitCode = 1;
+}

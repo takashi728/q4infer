@@ -1,0 +1,14 @@
+{
+  "name": "q4pi",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "q4pi": "bin/q4pi"
+  },
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "test": "node --test tests/test_q4pi.mjs"
+  }
+}
