@@ -162,3 +162,12 @@ The SMT runner can replay the historical arithmetic and transition predicates wi
 | BUG-46 | Verify batch admission | At width 2³²+1 the original size_t span length narrowed to int one before the capacity guard. | Check the native-width length against 16 and the remaining context before narrowing or allocating a journal. Test width arithmetic independently of storage. | `batch_admission` |
 
 The randomized suites exercise CPU code, CUDA kernels, real split-file loading, compiler include ordering, a NumPy diffusion oracle, and the installed Pi adapter. The historical build and profiler rows retain their original observations. Their properties check compilation and prediction parity; the CUPTI collector's historical crash cause remains unknown.
+
+## Phase 5 long-context and harness regressions
+
+| ID | Area | Observed issue or failing assumption | Root cause and fix | Property Test |
+|---|---|---|---|---|
+| BUG-47 | DFlash cache precision | Four logits in the two-position NumPy fixture fell outside tolerance after switching the cache to binary16. | Apply the FP16 storage boundary to the oracle's committed K/V before dense attention. Keep the noise block at compute precision and keep the existing tolerance. Exercise full and sliding layers beyond physical wrap. | `flash_window_wrap` |
+| BUG-48 | Branch admission | A copied parent checkpoint could not fit a child when the parent occupied the cache budget. | Link the immutable snapshot into the child radix tree and charge its pinned memory once, until the final owner releases it. Exercise admission and clearing with a one-checkpoint budget. | `branch_budget` |
+| BUG-49 | Response parity | Comparing two equivalent tool responses failed on their per-request call identifiers. | Check that each call ID belongs to its own response, then compare the generated fields. Check prompt accounting, fork hits and independent clearing on the same requests. | `sources_and_branches` |
+| BUG-50 | Request-local draft shortlist | A source-only token could remain in its dynamic proposal slot for a later request that never mentioned it. | At request priming, restore unused dynamic slots to their base IDs before applying the new sources. Check the actual GPU proposal row map across request boundaries. | `request_shortlist_isolation` |

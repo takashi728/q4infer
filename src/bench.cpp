@@ -307,8 +307,8 @@ int main(int argc, char **argv) try {
     check(cudaGetDeviceProperties(&prop, 0));
     require(prop.major == 12 && prop.minor == 0, "benchmark requires CC 12.0");
     Options args(argc, argv,
-                 {"--model", "--lora", "--dflash", "--proposal-head", "--drafts", "--draft-tokens",
-                  "--tokens", "--rounds", "--agentic", "--profile"},
+                 {"--model", "--lora", "--dflash", "--proposal-head", "--drafts", "--draft-tokens", "--ctx",
+                  "--prefill-tokens", "--tokens", "--rounds", "--agentic", "--profile"},
                  {"--drafts", "--draft-tokens"});
     auto head = args.value("--proposal-head", "optimized");
     int length = args.integer("--tokens", 48), drafts = args.integer("--draft-tokens", 3),
@@ -355,12 +355,62 @@ int main(int argc, char **argv) try {
     if (synth && !companion)
         synthetic_flash = std::make_unique<Synthetic>(true);
     auto flash = companion ? companion.get() : synthetic_flash ? &synthetic_flash->g : nullptr;
-    Model m(gg, lora.get(), std::max<size_t>(2048, prompt.size() + length + 16), head == "optimized", flash);
+    int cap = args.integer("--ctx", std::max<size_t>(2048, prompt.size() + length + 16));
+    Model m(gg, lora.get(), cap, head == "optimized", flash);
     m.use_flash = false;
     size_t free1;
     check(cudaMemGetInfo(&free1, &total));
     std::cout << "GPU engine allocation MiB " << (free0 - free1) / 1048576. << " | PLE pinned bytes "
               << gg.tensors.at("per_layer_token_embd.weight").data.size() << "\n";
+    if (args.contains("--prefill-tokens")) {
+        int n = args.integer("--prefill-tokens", 0);
+        require(flash && n > 64 && n <= cap - std::max(length, m.flash_block), "invalid native-context run");
+        m.use_flash = true;
+        std::vector<int> ids(n);
+        for (int i = 0; i < n; ++i)
+            ids[i] = prompt[i % prompt.size()];
+        auto start = Clock::now();
+        prefill(m, std::span(ids).first(n - 49));
+        auto snap = m.trunk.save();
+        auto tail = std::span(ids).last(49);
+        prefill(m, tail);
+        auto before = m.current_logits();
+        auto proposals = m.diffuse(m.trunk.next_id, drafts);
+        auto decode = [&](int k) {
+            Generation stats;
+            std::mt19937_64 rng(12);
+            std::vector<int> out;
+            generate(m, {0}, rng, length, k, k > 0, stats, false, {}, [&](int token) {
+                out.push_back(token);
+                return true;
+            });
+            return out;
+        };
+        std::cout << "context " << cap << " prefilled " << n << " prefill/checkpoint seconds "
+                  << seconds(start) << "\n";
+        auto expected = decode(0);
+        auto restore = [&] {
+            m.trunk.restore(snap);
+            prefill(m, tail);
+            require(before == m.current_logits() && proposals == m.diffuse(m.trunk.next_id, drafts),
+                    "cache wrap/restore changed target logits or draft proposals");
+        };
+        auto rate = [&](int k) {
+            auto elapsed = median_decode(
+                rounds, restore, [&] { return decode(k); },
+                [&](const auto &ids, int) {
+                    require(ids == expected, "long-context greedy parity failure");
+                });
+            return length / elapsed;
+        };
+        double single = rate(0), hybrid = rate(drafts);
+        check(cudaMemGetInfo(&free1, &total));
+        std::cout << "context " << cap << " active " << m.trunk.tokens.size() << " generated " << length
+                  << " T=1 tok/s " << single << " hybrid tok/s " << hybrid
+                  << " engine allocation delta bytes " << free0 - free1 << " device free bytes " << free1
+                  << " device total bytes " << total << " snapshot/replay matched\n";
+        return 0;
+    }
     std::cout << "Median of " << rounds << " warmed runs; draft head " << head << "\n";
     std::mt19937_64 rng(12);
     auto start = Clock::now();

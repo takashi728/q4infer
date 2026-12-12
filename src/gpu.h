@@ -72,10 +72,13 @@ __host__ __device__
 }
 struct AttInputs {
     float *q, *k, *iq;
-    const float *v, *ik, *qn, *kn, *iqn, *ikn;
+    const float *v;
+    float *ik;
+    const float *qn, *kn, *iqn, *ikn;
 };
 struct AttState {
-    float *keys, *values, *raw, *pooled;
+    float *keys, *values, *raw;
+    uint16_t *pooled;
 };
 void attend(Stream, Attention, const int *, AttInputs, AttState, float *scores, int *selected, float *partial,
             float *out);
@@ -85,9 +88,14 @@ void gather_ple(Stream, Matrix, const uint8_t *, const uint64_t *, float *, uint
 void mean_features(Stream, const float *, float *, int, int);
 void diffusion_conv(Stream, const float *, const float *, const float *, float *, int, int, int, int);
 void flash_rope(Stream, float *, int, int, int, const int *, float);
-void inject_kv(Stream, const float *, float *, const int *, int);
-void diffusion_attention(Stream, const float *, const float *, const float *, const float *, const float *,
-                         float *, float *, int, int, int, const int *, int, int);
+struct FlashKV {
+    uint16_t *keys, *values;
+    int rows;
+};
+void inject_kv(Stream, const float *, uint16_t *, const int *, int width, int rows);
+void inject_context(Stream, const float *, float *, const int *, int width);
+void diffusion_attention(Stream, const float *, const float *, const float *, FlashKV, float *, float *, int,
+                         int, int, const int *, int, int);
 void top_candidates(Stream, const float *, int, int, int *, int *);
 void select_chain(Stream, const float *, const int *, const int *, const float *, Matrix, Matrix, int,
                   const int *, int *);
@@ -103,6 +111,7 @@ void sample_sorted(Stream, const float *, int, const double *, int *, int *, dou
 
 void pack_proposal_rows(Stream, Matrix, Matrix, const int2 *, int, int *);
 struct Lattice {
+    static constexpr int context_rows = 32;
     int width = 0, top = 0, heads = 0, layers = 0, mlp = 0, factors = 0;
     float epsilon = 0, scale = 0;
     size_t pitch = 0;

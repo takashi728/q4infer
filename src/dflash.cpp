@@ -52,7 +52,7 @@ void Model::setup_flash(const Gguf &g) {
         l.epsilon = g.number("lilicorr.vector_eps");
         require(!fselect && l.width % l.heads == 0 && l.top * (l.top + 1) <= d && l.epsilon > 0,
                 "invalid LiLiCorr geometry");
-        l.context = trunk.alloc(size_t(capacity) * d, d);
+        l.context = trunk.ring(Lattice::context_rows, d, 1);
         l.pitch = 3 * d + 20 * l.width + 2 * l.mlp + 3 * l.factors + 32;
         l.workspace = allocate(l.pitch * (flash_block - 1) * l.top);
     }
@@ -66,11 +66,17 @@ void Model::setup_flash(const Gguf &g) {
     load_weights(g, true);
     for (int i = 0; i < layers; i++) {
         int kv = fkv * fdim;
-        flash_cache.emplace_back(trunk.alloc(size_t(capacity) * kv, kv),
-                                 trunk.alloc(size_t(capacity) * kv, kv));
         bool swa = !g.metadata.contains("dflash.attention.sliding_window_pattern") ||
                    g.array("dflash.attention.sliding_window_pattern").at(i);
-        windows.push_back(swa ? num("attention.sliding_window") : 0);
+        int w = swa ? num("attention.sliding_window") : 0;
+        windows.push_back(w);
+        int rows = w ? std::min(capacity, w + 32) : capacity;
+        size_t stride = (kv + 1) / 2;
+        auto cache = [&] {
+            auto p = w ? trunk.ring(rows, stride, std::min(capacity, w)) : trunk.alloc(rows * stride, stride);
+            return reinterpret_cast<uint16_t *>(p);
+        };
+        flash_cache.push_back({cache(), cache(), rows});
     }
     if (int top = std::max(fselect, lattice.top)) {
         sel_ids = allocate<int>(16 * top);
@@ -93,15 +99,15 @@ void Model::encode_flash(float *features) {
     auto x = linear("flash.fc.weight", features, tap_layers.size() * d, d);
     norm(s, x, vec("flash.enc.output_norm.weight", d), x, d, 1, feps);
     if (lattice.width)
-        inject_kv(s, x, lattice.context, positions, d);
+        inject_context(s, x, lattice.context, positions, d);
     auto base = used;
     for (int i = 0; i < flash_cache.size(); i++) {
         used = base;
         std::string p = "flash.blk." + std::to_string(i) + ".";
         int width = fkv * fdim;
         auto k = flash_query_key(p + "attn_k", x, fkv), v = linear(p + "attn_v.weight", x, d, width);
-        inject_kv(s, k, flash_cache[i].first, positions, width);
-        inject_kv(s, v, flash_cache[i].second, positions, width);
+        inject_kv(s, k, flash_cache[i].keys, positions, width, flash_cache[i].rows);
+        inject_kv(s, v, flash_cache[i].values, positions, width, flash_cache[i].rows);
     }
 }
 void Model::build_diffusion(int count, bool compact) {
@@ -137,9 +143,9 @@ void Model::build_diffusion(int count, bool compact) {
         auto k = flash_query_key(p + "attn_k", z, fkv);
         auto v = linear(p + "attn_v.weight", z, d, fdim * fkv);
         int span = (windows[i] ? std::min(graph_context, windows[i]) : graph_context) + count;
-        auto scores = buffer(size_t(span) * fheads), a = buffer(fdim * fheads);
-        diffusion_attention(s, q, k, v, flash_cache[i].first, flash_cache[i].second, scores, a, fheads, fkv,
-                            fdim, positions, windows[i], span);
+        auto a = buffer(fdim * fheads);
+        diffusion_attention(s, q, k, v, flash_cache[i], flash_scores, a, fheads, fkv, fdim, positions,
+                            windows[i], span);
         auto out = conv_side("attn", linear(p + "attn_output.weight", a, fdim * fheads, d), coef, 1);
         add_scaled(s, x, out, 1, d);
         norm(s, x, vec(p + "ffn_norm.weight", d), z, d, 1, feps);

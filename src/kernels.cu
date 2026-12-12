@@ -920,6 +920,7 @@ __device__ void rotate(float *x, int n, int pos, float base) {
     }
 }
 __global__ void prep(Attention a, const int *pos, AttInputs in, AttState st, size_t stride) {
+    int raw_rows = max(32, a.pool + 16);
     auto raw_input = in.ik;
     size_t off = blockIdx.z * stride;
     in.q += off;
@@ -944,18 +945,20 @@ __global__ void prep(Attention a, const int *pos, AttInputs in, AttState st, siz
         scale = in.iqn;
     } else {
         d = a.index_dim;
-        auto raw = st.raw + size_t(t) * d;
+        auto raw = st.raw + size_t(t % raw_rows) * d;
         for (int j = threadIdx.x; j < d; j += 128)
             raw[j] = in.ik[j];
         __syncthreads();
         if ((t + 1) % a.pool)
             return;
         int first = t + 1 - a.pool;
-        x = st.pooled + size_t(first / a.pool) * d;
+        // Each input row belongs to exactly one pool. Its last row is private
+        // scratch after the raw copy, so normalization and rotation stay FP32.
+        x = in.ik;
         for (int j = threadIdx.x; j < d; j += 128) {
             float v = 0;
             for (int p = first; p <= t; p++)
-                v += p < pos[0] ? st.raw[size_t(p) * d + j] : raw_input[(p - pos[0]) * stride + j];
+                v += p < pos[0] ? st.raw[size_t(p % raw_rows) * d + j] : raw_input[(p - pos[0]) * stride + j];
             x[j] = v / a.pool;
         }
         t = first;
@@ -971,6 +974,11 @@ __global__ void prep(Attention a, const int *pos, AttInputs in, AttState st, siz
     __syncthreads();
     rotate(x, a.rot, t, a.base);
     __syncthreads();
+    if (blockIdx.x == a.heads + a.kv + a.index_heads) {
+        auto row = reinterpret_cast<__half *>(st.pooled) + size_t(t / a.pool) * ((d + 1) & ~1);
+        for (int j = threadIdx.x; j < d; j += 128)
+            row[j] = __float2half(x[j]);
+    }
     if (blockIdx.x >= a.heads && blockIdx.x < a.heads + a.kv) {
         auto off = kv_offset(t, h, a.kv, 1 + (d + 3) / 4);
         float ka = 0, va = 0;
@@ -991,7 +999,7 @@ __global__ void prep(Attention a, const int *pos, AttInputs in, AttState st, siz
         }
     }
 }
-__global__ void block_scores(Attention a, const int *pos, const float *q, const float *p, float *scores,
+__global__ void block_scores(Attention a, const int *pos, const float *q, const uint16_t *p, float *scores,
                              size_t stride) {
     pos += blockIdx.z;
     q += blockIdx.z * stride;
@@ -1004,7 +1012,9 @@ __global__ void block_scores(Attention a, const int *pos, const float *q, const 
     for (int h = 0; h < a.index_heads; h++) {
         float dot = 0;
         for (int j = 0; j < a.index_dim; j++)
-            dot += q[h * a.index_dim + j] * p[size_t(b) * a.index_dim + j];
+            dot +=
+                q[h * a.index_dim + j] *
+                __half2float(reinterpret_cast<const __half *>(p)[size_t(b) * ((a.index_dim + 1) & ~1) + j]);
         score += fmaxf(0.f, dot);
     }
     scores[b] = score * rsqrtf(float(a.index_dim));
@@ -1199,28 +1209,30 @@ __global__ void draft_conv(const float *x, const float *coeff, const float *base
 __global__ void rotary_batch(float *x, int width, int rot, const int *pos, float base, size_t stride) {
     rotate(x + blockIdx.z * stride + blockIdx.x * width, rot, pos[blockIdx.z], base);
 }
-__global__ void draft_scores(const float *q, const float *prefix, const float *noise, float *scores,
+__global__ void draft_scores(const float *q, const __half *prefix, const float *noise, float *scores,
                              int heads, int kv, int d, const int *pos, int count, int window, size_t stride,
-                             int span) {
+                             int span, int rows) {
     int t = blockIdx.z, h = blockIdx.y, j = tid();
     int anchor = pos[0], begin = window ? max(0, pos[t] - window + 1) : 0;
     int p = j + begin;
     if (p >= anchor + count || j >= span)
         return;
-    auto key = p < anchor ? prefix + size_t(p) * kv * d : noise + (p - anchor) * stride;
-    key += h / (heads / kv) * d;
+    int head = h / (heads / kv) * d;
+    size_t row = size_t(p % rows) * ((kv * d + 1) & ~1);
     q += t * stride + h * d;
     float sum = 0;
     for (int i = 0; i < d; i++)
-        sum = fmaf(q[i], key[i], sum);
-    scores[t * stride + size_t(h) * span + j] = sum * rsqrtf(float(d));
+        sum = fmaf(
+            q[i], p < anchor ? __half2float(prefix[row + head + i]) : noise[(p - anchor) * stride + head + i],
+            sum);
+    scores[(size_t(t) * heads + h) * span + j] = sum * rsqrtf(float(d));
 }
-__global__ void draft_values(const float *scores, const float *prefix, const float *noise, float *out,
+__global__ void draft_values(const float *scores, const __half *prefix, const float *noise, float *out,
                              int heads, int kv, int d, const int *pos, int count, int window, size_t stride,
-                             int span) {
+                             int span, int rows) {
     int t = blockIdx.z, h = blockIdx.x, anchor = pos[0], begin = window ? max(0, pos[t] - window + 1) : 0;
     int n = anchor + count - begin;
-    scores += t * stride + size_t(h) * span;
+    scores += (size_t(t) * heads + h) * span;
     float peak = -INFINITY;
     for (int i = threadIdx.x; i < n; i += 128)
         peak = fmaxf(scores[i], peak);
@@ -1233,8 +1245,10 @@ __global__ void draft_values(const float *scores, const float *prefix, const flo
         float v = 0;
         for (int i = 0; i < n; i++) {
             int p = i + begin;
-            auto val = p < anchor ? prefix + size_t(p) * kv * d : noise + (p - anchor) * stride;
-            v += expf(scores[i] - peak) * val[h / (heads / kv) * d + j];
+            int col = h / (heads / kv) * d + j;
+            float value = p < anchor ? __half2float(prefix[size_t(p % rows) * ((kv * d + 1) & ~1) + col])
+                                     : noise[(p - anchor) * stride + col];
+            v += expf(scores[i] - peak) * value;
         }
         out[t * stride + h * d + j] = v / den;
     }
@@ -1310,17 +1324,26 @@ void diffusion_conv(Stream s, const float *x, const float *coef, const float *ba
 void flash_rope(Stream s, float *x, int heads, int width, int rot, const int *pos, float base) {
     rotary_batch<<<dim3(heads, 1, s.count), 128, 0, s.handle>>>(x, width, rot, pos, base, s.stride);
 }
-void inject_kv(Stream s, const float *x, float *cache, const int *pos, int n) {
-    for_elements(s, n,
-                 [=] __device__(int i, size_t row) { cache[size_t(pos[blockIdx.z]) * n + i] = x[row + i]; });
+void inject_context(Stream s, const float *x, float *cache, const int *pos, int n) {
+    for_elements(s, n, [=] __device__(int i, size_t row) {
+        cache[size_t(pos[blockIdx.z] % Lattice::context_rows) * n + i] = x[row + i];
+    });
 }
-void diffusion_attention(Stream s, const float *q, const float *k, const float *v, const float *ck,
-                         const float *cv, float *scores, float *out, int heads, int kv, int d, const int *pos,
-                         int window, int span) {
-    draft_scores<<<dim3(grid(span), heads, s.count), 128, 0, s.handle>>>(q, ck, k, scores, heads, kv, d, pos,
-                                                                         s.count, window, s.stride, span);
-    draft_values<<<dim3(heads, 1, s.count), 128, 0, s.handle>>>(scores, cv, v, out, heads, kv, d, pos,
-                                                                s.count, window, s.stride, span);
+void inject_kv(Stream s, const float *x, uint16_t *cache, const int *pos, int n, int rows) {
+    for_elements(s, n, [=] __device__(int i, size_t row) {
+        size_t slot = pos[blockIdx.z] % rows;
+        reinterpret_cast<__half *>(cache)[slot * ((n + 1) & ~1) + i] = __float2half(x[row + i]);
+    });
+}
+void diffusion_attention(Stream s, const float *q, const float *k, const float *v, FlashKV cache,
+                         float *scores, float *out, int heads, int kv, int d, const int *pos, int window,
+                         int span) {
+    draft_scores<<<dim3(grid(span), heads, s.count), 128, 0, s.handle>>>(
+        q, reinterpret_cast<const __half *>(cache.keys), k, scores, heads, kv, d, pos, s.count, window,
+        s.stride, span, cache.rows);
+    draft_values<<<dim3(heads, 1, s.count), 128, 0, s.handle>>>(
+        scores, reinterpret_cast<const __half *>(cache.values), v, out, heads, kv, d, pos, s.count, window,
+        s.stride, span, cache.rows);
 }
 void top_candidates(Stream s, const float *x, int n, int k, int *runs, int *out) {
     sorted_runs<<<dim3((n + 255) / 256, 1, s.count), 256, 0, s.handle>>>(x, runs, n, k, s.stride);
@@ -1397,7 +1420,7 @@ __global__ void node_inputs(Stream source, Stream nodes, Lattice l, const float 
     for (int j = threadIdx.x; j < d; j += 128) {
         tokens[off + j] = element(emb, token, j);
         passes[off + j] = hidden[t * source.stride + j];
-        anchor[off + j] = l.context[size_t(pos[0] - 1) * d + j];
+        anchor[off + j] = l.context[size_t((pos[0] - 1) % Lattice::context_rows) * d + j];
     }
 }
 __global__ void node_pos(size_t stride, Lattice l, Matrix slots, Matrix ranks, const float *token,

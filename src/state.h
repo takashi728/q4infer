@@ -1,12 +1,13 @@
 #pragma once
 #include "gpu.h"
 namespace q4 {
-// Strided append-only arrays snapshot just their live prefix. Ring histories
-// and recurrent state use stride zero and are always saved in full.
+// Ring snapshots serialize live rows in chronological order, including across wrap.
 struct Region {
     Device data;
     size_t words, stride;
     unsigned period;
+    size_t history = 0;
+    bool incomplete = false;
     Region(size_t n, size_t row = 0, unsigned tokens = 1)
         : data(4 * n), words(n), stride(row), period(tokens) {
         check(cudaMemset(data.p, 0, 4 * n));
@@ -45,6 +46,7 @@ struct State {
     std::vector<float> logits;
     std::vector<std::unique_ptr<Region>> regions;
     float *alloc(size_t words, size_t stride = 0, unsigned period = 1);
+    float *ring(size_t rows, size_t stride, size_t history, bool incomplete = false);
     size_t snapshot_bytes() const;
     Snapshot save() const;
     void restore(const Snapshot &);
@@ -58,6 +60,7 @@ struct State {
     int verified_count = 0, retained_count = 0;
     const float *verified_rows = nullptr;
     std::unique_ptr<Device> backup;
+    size_t backup_words = 0;
     int saved_next = -1;
     size_t saved_length = 0;
     std::vector<float> saved_logits;

@@ -34,7 +34,15 @@ struct Options : std::map<std::string, std::string> {
 inline void index_prompt(Generation &g, Model &m, const Tokenizer &tok, const Json &req, size_t prompt_size) {
     g.index.extend(m.trunk.tokens);
     g.set_literals(tok.tool_literals(req));
-    g.add_sources(tok.edit_sources(req, prompt_size * 12));
+    auto sources = tok.edit_sources(req, prompt_size * 12);
+    if (req.has("speculate_sources")) {
+        for (auto &value : req.at("speculate_sources").array()) {
+            auto ids = tok.encode(value.str());
+            sources.push_back(-1);
+            sources.insert(sources.end(), ids.begin(), ids.end());
+        }
+    }
+    g.add_sources(std::move(sources));
 }
 void serve(Model &, const Tokenizer &, std::string address, int port, int drafts, bool lookup);
 } // namespace q4

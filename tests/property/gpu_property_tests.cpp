@@ -1,6 +1,7 @@
 #include "prop.h"
 #include "projection_oracle.h"
 #include "ple.h"
+#include "state.h"
 #include <numeric>
 using namespace q4;
 using prop::Input;
@@ -107,8 +108,8 @@ void pooled(Input &in) {
         auto w = gain.floats();
         attend({}, a, (int *)pos.p,
                {q.floats(), k.floats(), iq.floats(), v.floats(), ik.floats(), w, w, w, w},
-               {keys.floats(), values.floats(), raw.floats(), pooled.floats()}, scores.floats(),
-               (int *)selected.p, parts.floats(), out.floats());
+               {keys.floats(), values.floats(), raw.floats(), static_cast<uint16_t *>(pooled.p)},
+               scores.floats(), (int *)selected.p, parts.floats(), out.floats());
         std::vector<int> order((t + 1) / pool);
         std::iota(order.begin(), order.end(), 0);
         std::stable_sort(order.begin(), order.end(), [&](int l, int r) { return unpooled[l] > unpooled[r]; });
@@ -123,6 +124,41 @@ void pooled(Input &in) {
         require(get<int>(selected, expected.size()) == expected, "sparse cell set differs");
         double mean = std::accumulate(expected.begin(), expected.end(), 0.) / expected.size() * .5;
         require(std::abs(get<float>(out, 1)[0] - mean) < 1e-4, "sparse attention output differs");
+    }
+}
+void ring_snapshot(Input &in) {
+    int history = in.between(1, 49), rows = history + in.between(16, 32);
+    int n = in.between(1, 4 * rows), stride = in.between(1, 7);
+    bool partial = in.bit();
+    State state;
+    auto *ring = state.ring(rows, stride, history, partial);
+    state.tokens.resize(n);
+    std::vector<int> contents(rows * stride);
+    for (auto &word : contents)
+        word = int(in.next());
+    check(cudaMemcpy(ring, contents.data(), contents.size() * 4, cudaMemcpyHostToDevice));
+    int live = partial ? n % history : std::min(n, history);
+    auto snap = state.save();
+    require(snap.data.size() == live * stride, "snapshot includes dead ring rows");
+    state.checkpoint();
+    for (bool rewind : {false, true}) {
+        check(cudaMemset(ring, 0, contents.size() * 4));
+        state.tokens.resize(n + rows + 1);
+        if (rewind)
+            state.rewind();
+        else
+            state.restore(snap);
+        std::vector<int> got(contents.size());
+        check(cudaMemcpy(got.data(), ring, got.size() * 4, cudaMemcpyDeviceToHost));
+        for (int i = n - live; i < n; ++i) {
+            auto offset = (i % rows) * stride;
+            require(
+                std::equal(got.begin() + offset, got.begin() + offset + stride, contents.begin() + offset),
+                "live ring bits changed");
+            require(!std::memcmp(snap.data.data() + (i - n + live) * stride, contents.data() + offset,
+                                 stride * 4),
+                    "snapshot not in logical time order");
+        }
     }
 }
 void collisions(Input &in) {
@@ -152,6 +188,7 @@ void collisions(Input &in) {
 }
 } // namespace
 void gpu_properties() {
+    prop::run("ring_snapshot_restore", 64, ring_snapshot);
     prop::run("all_quant_formats", 96, [](Input &i) { quant_projection(i, false); });
     prop::run("partial_tile_dots", 24, [](Input &i) { quant_projection(i, true); });
     prop::run("delta_small_norm", 64, [](Input &i) { delta_case(i, false); });

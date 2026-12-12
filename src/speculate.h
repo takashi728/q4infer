@@ -1,6 +1,7 @@
 #pragma once
 #include "model.h"
 #include <random>
+#include <optional>
 #include <unordered_map>
 namespace q4 {
 struct Sampling {
@@ -66,28 +67,38 @@ int generate(Model &m, Sampling opt, std::mt19937_64 &rng, int limit, int drafts
     return count;
 }
 struct PrefixCache {
+  private:
     struct Entry {
         Snapshot trunk, draft;
-        size_t bytes;
+        size_t bytes, &used;
+        Entry(Model &m, size_t charge, size_t &account)
+            : trunk(m.trunk.save()), draft(m.draft.save()), bytes(charge), used(account) { used += bytes; }
+        ~Entry() { used -= bytes; }
     };
     struct Node {
         std::vector<int> edge;
         std::map<int, std::unique_ptr<Node>> children;
-        std::unique_ptr<Entry> entry;
+        std::shared_ptr<Entry> entry;
     };
+  public:
+    PrefixCache(const PrefixCache &) = delete;
     explicit PrefixCache(size_t budget = 128ul << 30) : budget(budget) {}
     size_t bytes() const { return used; }
     static bool fits(size_t used, size_t bytes, size_t budget) { return bytes <= budget - used; }
-    size_t restore(Model &, const std::string &, std::span<const int>);
-    void store(Model &, const std::string &);
+    size_t restore(Model &, const std::string &, std::span<const int>, const std::string &parent = {},
+                   const std::string &owner_id = {});
+    size_t clear(std::optional<std::string> owner = std::nullopt);
+    void store(Model &, const std::string &, const std::string &owner_id = {},
+               const std::string &parent = {});
 
   private:
-    Entry *find(const std::string &, std::span<const int>);
+    void link(const std::string &, const std::string &, std::shared_ptr<Entry>);
+    Node *find(const std::string &, std::span<const int>);
     size_t budget, used = 0;
     uint64_t clock = 0;
     struct Session {
+        std::string owner_id;
         Node root;
-        size_t bytes = 0;
         uint64_t stamp = 0;
     };
     std::map<std::string, Session> sessions;

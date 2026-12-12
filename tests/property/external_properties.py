@@ -146,6 +146,13 @@ def model_properties(exe, fixture, root):
 
     property_cases("diffusion_conditioning", 5, flash)
 
+    def wrap(c):
+        prefix = [c[i % len(c)] % 120 for i in range(40 + c[0] % 8)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            diffusion_oracle(root, exe, seed=c[1], prefix=prefix, anchor=c[2] % 120)
+
+    property_cases("flash_window_wrap", 4, wrap)
+
     def geometry(c):
         # Use a metadata-only companion for the admission check. Validated candidates
         # proceed to the tensor lookup; invalid candidates must fail at admission.
@@ -297,7 +304,55 @@ def protocol(base):
         usage = rows[-1]["usage"]
         assert usage["prompt_tokens_details"]["cached_tokens"] == usage["prompt_tokens"]
 
+        stats = rows[-1]["q4infer_stats"]
+        assert stats["context_used"] == usage["total_tokens"]
+        assert stats["cached_tokens"] == usage["prompt_tokens"]
+        assert stats["decode_ms"] > 0 and stats["tok_per_sec"] > 0
+
     property_cases("sse_request_variants", 24, wire)
+
+    def post(path, body=None, headers=None):
+        request = urllib.request.Request(base + path, json.dumps(body).encode() if body is not None else b"",
+                                         {"Content-Type": "application/json", **(headers or {})})
+        with urllib.request.urlopen(request, timeout=15) as reply:
+            return json.load(reply)
+
+    def sources_and_branches(c):
+        parent, child = f"parent-{c[0]}", f"child-{c[0]}"
+        clear = "/v1/sessions/clear"
+        chat = "/v1/chat/completions"
+        key = {"x-session-id": parent, "x-session-affinity": str(c[1])}
+        body = {"messages": [{"role": "user", "content": "Read file a. " + str(c[2])}],
+                "temperature": 0, "max_tokens": 2 + c[3] % 24, "prompt_cache_key": str(c[4])}
+        original = post(chat, body, key)
+        n = original["usage"]["prompt_tokens"]
+        hints = ['"path":"a"', "wrong/file.py" * (1 + c[5] % 15), "tool_call"]
+        branch = {"x-session-id": child}
+        body.update(speculate_sources=hints, prompt_cache_key=str(c[6]))
+        if c[7] % 2:
+            branch["x-branch-from"] = parent
+        else:
+            body["branch_from"] = parent
+        fork = post(chat, body, branch)
+        stats = fork["q4infer_stats"]
+        assert fork["usage"]["prompt_tokens"] == n == stats["cached_tokens"]
+        def visible(reply):
+            message = reply["choices"][0]["message"]
+            for call in message.get("tool_calls", []):
+                assert call.pop("id").startswith(reply["id"])
+            return message
+        assert visible(fork) == visible(original)
+        assert stats["context_used"] == fork["usage"]["total_tokens"] <= stats["context_capacity"] == 2048
+        assert 0 <= stats["accepted"] <= stats["verified"] and stats["suffix_drafts"] >= 0
+        assert stats["prefill_ms"] >= 0 and stats["tok_per_sec"] > 0
+        assert post(clear, {"session_id": parent}) == {"cleared": 1}
+        branch.pop("x-branch-from", None)
+        body.pop("branch_from", None)
+        assert post(chat, body, branch)["q4infer_stats"]["cached_tokens"] == n
+        assert post(clear)["cleared"] >= 1
+        assert post(chat, body, branch)["q4infer_stats"]["cached_tokens"] == 0
+
+    property_cases("sources_and_branches", 8, sources_and_branches)
     adapter = os.environ.get("Q4INFER_PI_ADAPTER")
     if adapter:
 

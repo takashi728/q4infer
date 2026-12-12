@@ -147,6 +147,9 @@ def check(
                 v = np.repeat(
                     mm("attn_v", sources).reshape(-1, nk, dh), nh // nk, axis=1
                 )
+                # Only committed prefix K/V cross the binary16 cache boundary.
+                k[:offset] = k[:offset].astype(np.float16)
+                v[:offset] = v[:offset].astype(np.float16)
                 a = np.einsum("thd,shd->ths", q, k) / np.sqrt(dh)
                 if il == 1:
                     for i in range(count):

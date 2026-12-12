@@ -14,7 +14,7 @@ static void write_rows(std::ofstream &file, const std::vector<std::vector<float>
 int main(int argc, char **argv) try {
     Options args(argc, argv);
     if (args.contains("--help")) {
-        std::cout << "q4infer --model SHARD [--lora FILE] [--host 127.0.0.1] [--port 8080] [--ctx 4096] "
+        std::cout << "q4infer --model SHARD [--lora FILE] [--host 127.0.0.1] [--port 8080] [--ctx 65536] "
                      "[--spec none|mtp|dflash|dflash2|hybrid] [--draft-tokens 1..15] [--dflash FILE] "
                      "[--proposal-head full|optimized]\n"
                   << "q4infer --model SHARD --tokens ID,ID --logits FILE [--chunk 1..16] [--mtp-logits "
@@ -36,7 +36,9 @@ int main(int argc, char **argv) try {
     require(head == "full" || head == "optimized", "invalid --proposal-head");
     auto companion = args.file("--dflash");
     require((spec != "dflash" && spec != "dflash2") || companion, "--dflash companion required for " + spec);
-    Model model(g, lora.get(), args.integer("--ctx", 4096), head == "optimized", companion.get());
+    Model model(g, lora.get(),
+                args.integer("--ctx", std::min<uint64_t>(65536, g.integer("qwen4exp.context_length"))),
+                head == "optimized", companion.get());
     model.use_flash = companion && spec != "mtp" && spec != "none";
     if (args.contains("--tokens")) {
         std::vector<int> tokens;

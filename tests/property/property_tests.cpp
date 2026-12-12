@@ -1,5 +1,5 @@
 #include "prop.h"
-#include "speculate.h"
+#include "chat.h"
 #include "stream_parser.h"
 #include "tokenizer.h"
 #include <cstring>
@@ -265,6 +265,21 @@ void model_properties(const fs_path &root) {
         extend(large.tensors.at("output.weight"));
         extend(large_repair.tensors.at("output.weight.lora_b"));
         Model large_model(large, &large_repair, 48, true);
+        prop::run("request_shortlist_isolation", 12, [&](Input &in) {
+            auto prefix = in.tokens(in.between(1, 6), base);
+            int slot = base + in.between(0, dynamic - 1), hint = slot + dynamic;
+            large_model.reset();
+            prefill(large_model, prefix);
+            auto draft_logits = [&] {
+                large_model.seed_draft();
+                return large_model.forward(V{prefix.back()}, Pass::Draft).front();
+            };
+            large_model.update_shortlist(V{hint});
+            require(std::isfinite(draft_logits()[hint]), "source row missing from draft head");
+            large_model.update_shortlist(prefix, true);
+            auto fresh = draft_logits();
+            require(std::isfinite(fresh[slot]) && std::isinf(fresh[hint]), "source row leaked across requests");
+        });
         prop::run("draft_shortlist_ids", 16, [&](Input &in) {
             int slot = base + in.between(0, dynamic - 1), replacement = slot + dynamic;
             V prefix = in.tokens(in.between(1, 5), base);
@@ -284,6 +299,41 @@ void model_properties(const fs_path &root) {
             near(target, large_model.forward(next, Pass::Verify));
         });
     }
+    Tokenizer tokenizer(g);
+    prop::run("out_of_band_suffix", 24, [&](Input &in) {
+        Json req(O{{"messages", A{O{{"role", "user"}, {"content", "Read another file."}}}}});
+        auto prompt = tokenizer.chat(req);
+        std::string text = "abcdefghijklmnop";
+        std::rotate(text.begin(), text.begin() + in.between(0, 15), text.end());
+        auto ids = tokenizer.encode(text);
+        int cut = in.between(2, ids.size() - 1);
+        std::get<O>(req.value)["speculate_sources"] = A{text, "XYZ"};
+        Generation stat;
+        m.reset();
+        prefill(m, prompt);
+        index_prompt(stat, m, tokenizer, req, prompt.size());
+        int order;
+        auto result = stat.edits.match(std::span(ids).first(cut - 1), ids[cut - 1],
+                                       stat.source_tokens, 15, order);
+        require(result == V(ids.begin() + cut, ids.end()), "source lost or crossed its boundary");
+        require(m.trunk.tokens == prompt && tokenizer.chat(req) == prompt, "source altered target context");
+    });
+    prop::run("branch_budget", 16, [&](Input &in) {
+        auto ids = in.tokens(in.between(2, 12), m.vocab);
+        m.reset();
+        prefill(m, ids);
+        size_t bytes = m.trunk.snapshot_bytes() + m.draft.snapshot_bytes();
+        PrefixCache c(bytes + in.between(0, 32));
+        c.store(m, "parent-key", "parent");
+        require(c.restore(m, "child-key", ids, "parent", "child") == ids.size(), "branch missed parent");
+        auto extended = in.tokens(in.between(1, 4), m.vocab);
+        prefill(m, extended);
+        c.store(m, "child-key", "child", "parent");
+        require(c.restore(m, "parent-key", ids) == ids.size() && c.bytes() == bytes, "branch evicted parent");
+        require(c.clear("parent") == 1 && c.bytes() == bytes, "clearing parent freed shared pages");
+        require(c.restore(m, "child-key", ids) == ids.size(), "child lost inherited checkpoint");
+        require(c.clear() == 1 && !c.bytes(), "clear leaked cache charge");
+    });
     prop::run("snapshot_sampler", 12, [&](Input &in) {
         auto ids = in.tokens(in.between(1, 10), m.vocab);
         m.reset();

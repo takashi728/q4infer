@@ -1,4 +1,5 @@
 #include "speculate.h"
+#include <set>
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -305,9 +306,9 @@ std::vector<int> generate_step(Model &m, Sampling options, std::mt19937_64 &rng,
         m.forward(tokens, Pass::Align);
     return tokens;
 }
-PrefixCache::Entry *PrefixCache::find(const std::string &session, std::span<const int> tokens) {
+PrefixCache::Node *PrefixCache::find(const std::string &session, std::span<const int> tokens) {
     const auto it = sessions.find(session);
-    Entry *hit = nullptr;
+    Node *hit = nullptr;
     if (it != sessions.end()) {
         auto *n = &it->second.root;
         size_t at = 0;
@@ -321,47 +322,91 @@ PrefixCache::Entry *PrefixCache::find(const std::string &session, std::span<cons
                 break;
             at += n->edge.size();
             if (n->entry)
-                hit = n->entry.get();
+                hit = n;
         }
     }
     return hit;
 }
-size_t PrefixCache::restore(Model &m, const std::string &session, std::span<const int> tokens) {
+size_t PrefixCache::restore(Model &m, const std::string &session, std::span<const int> tokens,
+                            const std::string &parent, const std::string &owner_id) {
     auto *hit = find(session, tokens);
+    auto key = session;
+    if (!parent.empty()) {
+        for (auto &[name, tree] : sessions) {
+            if (tree.owner_id != parent)
+                continue;
+            auto *candidate = find(name, tokens);
+            if (candidate && (!hit || candidate->entry->trunk.tokens.size() > hit->entry->trunk.tokens.size())) {
+                hit = candidate;
+                key = name;
+            }
+        }
+    }
     if (!hit) {
         m.reset();
         return 0;
     }
-    sessions.at(session).stamp = ++clock;
-    m.trunk.restore(hit->trunk);
-    m.draft.restore(hit->draft);
-    return hit->trunk.tokens.size();
+    sessions.at(key).stamp = ++clock;
+    auto entry = hit->entry;
+    m.trunk.restore(entry->trunk);
+    m.draft.restore(entry->draft);
+    if (key != session)
+        link(session, owner_id, entry);
+    return entry->trunk.tokens.size();
 }
-void PrefixCache::store(Model &m, const std::string &session) {
+size_t PrefixCache::clear(std::optional<std::string> owner) {
+    return std::erase_if(sessions, [&](const auto &it) { return !owner || it.second.owner_id == *owner; });
+}
+void PrefixCache::store(Model &m, const std::string &session, const std::string &owner_id,
+                        const std::string &parent) {
     if (m.trunk.tokens.empty())
         return;
     size_t bytes = m.trunk.snapshot_bytes() + m.draft.snapshot_bytes();
     if (bytes > budget)
         return;
     auto *existing = find(session, m.trunk.tokens);
-    size_t replaced =
-        existing && existing->trunk.tokens.size() == m.trunk.tokens.size() ? existing->bytes : 0;
+    size_t replaced = 0;
+    if (existing && existing->entry->trunk.tokens.size() == m.trunk.tokens.size()) {
+        if (existing->entry.use_count() > 1)
+            return; // Both branches already point to this exact checkpoint.
+        replaced = existing->entry->bytes;
+    }
+    if (!parent.empty()) {
+        size_t protected_bytes = 0;
+        std::set<const Entry *> seen;
+        auto charge = [&](auto &self, const Node &n) -> void {
+            if (n.entry && seen.insert(n.entry.get()).second)
+                protected_bytes += n.entry->bytes;
+            for (auto &[id, child] : n.children)
+                self(self, *child);
+        };
+        for (auto &[name, tree] : sessions)
+            if (tree.owner_id == parent)
+                charge(charge, tree.root);
+        if (!fits(protected_bytes, bytes, budget))
+            return;
+    }
     // Charge the net replacement before evicting other sessions.
     while (!fits(used - replaced, bytes, budget) && !sessions.empty()) {
         // Evict inactive sessions first, in order of last successful access.
         auto oldest = std::min_element(sessions.begin(), sessions.end(), [&](const auto &a, const auto &b) {
-            return std::pair{a.first == session, a.second.stamp} <
-                   std::pair{b.first == session, b.second.stamp};
+            auto priority = [&](const auto &s) {
+                return std::tuple{!parent.empty() && s.second.owner_id == parent, s.first == session,
+                                  s.second.stamp};
+            };
+            return priority(a) < priority(b);
         });
         if (oldest->first == session)
             replaced = 0;
-        used -= oldest->second.bytes;
         sessions.erase(oldest);
     }
-    auto entry = std::make_unique<Entry>(Entry{m.trunk.save(), m.draft.save(), bytes});
+    link(session, owner_id, std::make_shared<Entry>(m, bytes, used));
+}
+void PrefixCache::link(const std::string &session, const std::string &owner_id, std::shared_ptr<Entry> entry) {
     auto &owner = sessions[session];
+    owner.owner_id = owner_id;
     auto *n = &owner.root;
-    std::span<const int> tail = m.trunk.tokens;
+    std::span<const int> tail = entry->trunk.tokens;
     while (!tail.empty()) {
         auto &link = n->children[tail[0]];
         if (!link) {
@@ -384,8 +429,6 @@ void PrefixCache::store(Model &m, const std::string &session) {
         n = link.get();
         tail = tail.subspan(same);
     }
-    used = used - replaced + bytes;
-    owner.bytes = owner.bytes - replaced + bytes;
     owner.stamp = ++clock;
     n->entry = std::move(entry);
 }

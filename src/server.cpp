@@ -65,6 +65,8 @@ Request read_request(int fd) {
     }
     if (r.method == "POST") {
         require(!r.headers.contains("transfer-encoding"), "Content-Length required");
+        if (r.path == "/v1/sessions/clear" && !r.headers.contains("content-length"))
+            r.headers["content-length"] = "0";
         auto value = r.headers.at("content-length");
         size_t length;
         auto [p, e] = std::from_chars(value.data(), value.data() + value.size(), length);
@@ -72,14 +74,22 @@ Request read_request(int fd) {
                 "invalid Content-Length");
         while (data.size() - sep - 4 < length)
             more();
-        r.body = Json::parse(std::string_view(data).substr(sep + 4, length));
+        if (!length && r.path == "/v1/sessions/clear")
+            r.body = O{};
+        else
+            r.body = Json::parse(std::string_view(data).substr(sep + 4, length));
     }
     return r;
 }
 using streaming::Parser;
 void complete(int fd, Model &model, const Tokenizer &tok, PrefixCache &cache, Request &r, int drafts,
               bool lookup, uint64_t seq, bool &streaming) {
+    using Clock = std::chrono::steady_clock;
+    auto start = Clock::now();
     auto &req = r.body;
+    if (req.has("speculate_sources"))
+        for (auto &value : req.at("speculate_sources").array())
+            (void)value.str();
     auto fixed = tok.forced_tool_prefix(req);
     size_t schema = 0;
     auto tokens = tok.chat(req, &schema);
@@ -105,7 +115,12 @@ void complete(int fd, Model &model, const Tokenizer &tok, PrefixCache &cache, Re
     auto session =
         Json(A{r.headers["x-session-id"], r.headers["x-session-affinity"], req.text("prompt_cache_key")})
             .dump();
-    size_t cached = cache.restore(model, session, tokens);
+    auto &owner = r.headers["x-session-id"];
+    std::string parent =
+        r.headers.contains("x-branch-from") ? r.headers.at("x-branch-from") : req.text("branch_from");
+    require(parent.empty() || (!owner.empty() && owner != parent), "branch requires a distinct x-session-id");
+    size_t cached = cache.restore(model, session, tokens, parent, owner);
+    auto store = [&] { cache.store(model, session, owner, parent); };
     size_t pos = cached;
     while (pos < tokens.size()) {
         constexpr size_t checkpoint = 1024;
@@ -114,7 +129,7 @@ void complete(int fd, Model &model, const Tokenizer &tok, PrefixCache &cache, Re
             n = std::min(n, schema - pos);
         prefill(model, std::span(tokens).subspan(pos, n), drafts > 0);
         pos += n;
-        cache.store(model, session);
+        store();
     }
     std::string id = "chatcmpl-" + std::to_string(seq);
     long now = std::time(nullptr);
@@ -140,9 +155,12 @@ void complete(int fd, Model &model, const Tokenizer &tok, PrefixCache &cache, Re
     emit({{"role", "assistant"}});
     std::mt19937_64 rng(req.has("seed") ? uint64_t(req.number("seed", 0)) : std::random_device{}());
     Generation stat;
-    if (lookup)
+    if (lookup || req.has("speculate_sources"))
         index_prompt(stat, model, tok, req, tokens.size());
-    model.update_shortlist(tokens);
+    model.update_shortlist(tokens, true);
+    model.update_shortlist(stat.source_tokens);
+    stat.shortlist_seen = tokens.size();
+    auto decode_start = Clock::now();
     NamedToolBoundary boundary;
     bool done = false;
     std::string held;
@@ -186,17 +204,30 @@ void complete(int fd, Model &model, const Tokenizer &tok, PrefixCache &cache, Re
         held.erase(0, held.size() - keep);
         return true;
     });
+    auto decode_end = Clock::now();
     parser.push(held, true);
     auto finish = streaming::finish_reason(done, parser);
     if (model.trunk.tokens.size() == tokens.size() + count)
-        cache.store(model, session);
+        store();
     O usage{{"prompt_tokens", int(tokens.size())},
             {"completion_tokens", count},
             {"total_tokens", int(tokens.size()) + count},
             {"prompt_tokens_details", O{{"cached_tokens", int(cached)}}}};
+    using Millis = std::chrono::duration<double, std::milli>;
+    double decode_ms = Millis(decode_end - decode_start).count();
+    O telemetry{{"tok_per_sec", decode_ms > 0 ? 1000 * count / decode_ms : 0},
+                {"accepted", stat.accepted},
+                {"verified", stat.verified},
+                {"suffix_drafts", stat.lookup_drafts},
+                {"cached_tokens", int(cached)},
+                {"prefill_ms", Millis(decode_start - start).count()},
+                {"decode_ms", decode_ms},
+                {"context_used", int(tokens.size()) + count},
+                {"context_capacity", model.capacity}};
     if (stream) {
         auto last = envelope(A{O{{"index", 0}, {"delta", O{}}, {"finish_reason", finish}}});
         last["usage"] = usage;
+        last["q4infer_stats"] = telemetry;
         event(last);
         send_all(fd, "data: [DONE]\n\n");
     } else {
@@ -207,6 +238,7 @@ void complete(int fd, Model &model, const Tokenizer &tok, PrefixCache &cache, Re
             message["tool_calls"] = parser.calls;
         auto o = envelope(A{O{{"index", 0}, {"message", message}, {"finish_reason", finish}}});
         o["usage"] = usage;
+        o["q4infer_stats"] = telemetry;
         response(fd, 200, "OK", o);
     }
 }
@@ -244,7 +276,15 @@ void serve(Model &m, const Tokenizer &tok, std::string address, int port, int dr
                 response(fd, 200, "OK",
                          O{{"object", "list"},
                            {"data", A{O{{"object", "model"}, {"id", model_id}, {"owned_by", "local"}}}}});
-            else if (r.method == "POST" && r.path == "/v1/chat/completions")
+            else if (r.method == "POST" && r.path == "/v1/sessions/clear") {
+                auto &fields = std::get<O>(r.body.value);
+                require(fields.empty() || (fields.size() == 1 && fields.contains("session_id")),
+                        "expected optional session_id");
+                std::optional<std::string> owner;
+                if (r.body.has("session_id"))
+                    owner = r.body.at("session_id").str();
+                response(fd, 200, "OK", O{{"cleared", double(cache.clear(owner))}});
+            } else if (r.method == "POST" && r.path == "/v1/chat/completions")
                 complete(fd, m, tok, cache, r, drafts, lookup, ++seq, streaming);
             else
                 response(fd, 404, "Not Found", O{{"error", "unknown endpoint"}});

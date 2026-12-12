@@ -55,9 +55,9 @@ Based on the `qwen4exp` GGUF schema and model geometry:
 | Tier | Contents | Size Estimate | Access Pattern |
 |---|---|---|---|
 | **RTX 5090 GDDR7 (32 GiB)** | All 40 trunk layers + MTP `blk.40` (4-bit `IQ4_XS`/`Q4_K` repacked into Blackwell coalesced warp tiles), `tok_embd`, `output` | ~20–22 GiB | 100% GPU-resident, zero PCIe weight streaming |
-| **RTX 5090 GDDR7 Workspace** | FP8/Q8 QSA KV cache, QSA raw+pooled indexer cache, 30 DeltaNet `S`+conv states, PLE conv history, 256 MiB PLE GPU hot-row cache, CUDA Graph activations | ~9–10 GiB | Static zero-malloc arena + transactional snapshot buffer |
+| **RTX 5090 GDDR7 Workspace** | Int8 QSA K/V with FP32 per-head scales, FP32 raw indexer ring and FP16 pooled keys, 30 DeltaNet `S`+conv states, PLE conv history, 256 MiB PLE GPU hot-row cache, CUDA Graph activations | ~9–10 GiB | Static zero-malloc arena + transactional snapshot buffer |
 | **192 GB DDR5 Host RAM (Pinned / mmap)** | `per_layer_token_embd.weight` (PLE/Engram table) | ~12–21 GB (quant-dependent) | Async prefetch + GPU hot-row cache (<15 μs/step) |
-| **192 GB DDR5 Radix Prefix Cache** | Session-keyed prefix pages (QSA KV pages + DeltaNet `S`/conv snapshots + PLE conv state + MTP hidden state) | Up to ~128 GB | Keyed by token prefix + `x-session-id` / `prompt_cache_key` |
+| **192 GB DDR5 Radix Prefix Cache** | Session-keyed prefix pages (QSA KV pages + DeltaNet `S`/conv snapshots + PLE conv state + MTP hidden state) | 128 GiB snapshot budget | Keyed by token prefix + `x-session-id` / `prompt_cache_key` |
 
 ---
 
@@ -75,6 +75,30 @@ The target graph accepts 1–16 tokens. On `sm_120a`, Q8_0, Q4_K, Q5_K and IQ4_X
 
 ---
 
+### Native context storage
+
+The server defaults to 65,536 tokens, capped by the checkpoint's advertised context length. Use `--ctx 131072` for a 131,072-token session. The trunk keeps quantized attention K/V for all positions. Each QSA layer keeps FP32 raw indexer keys in a `max(32, pool + 16)`-row ring. Completed, normalized and rotated pool keys use FP16. A snapshot copies only the current incomplete raw pool.
+
+Companion layers store FP16 K/V. A sliding layer has `min(capacity, window + 32)` physical rows. A global layer has one row per context position. The published companion uses five 2,048-token sliding layers. Attention scratch is shared across companion layers and sized for the largest live span. A snapshot serializes a wrapped window in two ordered copies. Verification can write up to 16 speculative positions ahead without destroying an accepted window.
+
+The native-context benchmark repeats a tokenized coding prompt to the requested length. It restores a pinned checkpoint 49 tokens before the end of prefill, compares the full target logit vector and DFlash proposal IDs, and checks the hybrid completion against single-token greedy decoding. Restore and replay are outside the timed decode interval.
+
+```sh
+for ctx in 65536 131072; do
+  ./build/q4infer_bench --ctx "$ctx" --prefill-tokens "$((ctx - 64))" --tokens 64 \
+    --model models/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf \
+    --lora models/Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf \
+    --dflash models/dflash2-Qwen4-35B-A3B-Q8_0.gguf --proposal-head optimized --draft-tokens 15
+done
+```
+
+RTX 5090 Release measurements use the median of three warmed 64-token completions. Both runs reached their final context position. The allocation column is the change in CUDA-reported free memory from before model construction to after decode, including graphs and verification journals.
+
+| Context capacity | Prompt tokens | T=1 tok/s | Hybrid tok/s | Engine allocation delta (bytes) | Device free (bytes) |
+|---:|---:|---:|---:|---:|---:|
+| 65,536 | 65,472 | 65.94 | 124.26 | 25,256,001,536 | 7,860,781,056 |
+| 131,072 | 131,008 | 32.49 | 50.96 | 26,046,627,840 | 7,070,154,752 |
+
 ## 5. Pi Harness HTTP/SSE Protocol Compatibility
 Compatible with `/home/me/repos/pi/packages/ai/src/api/openai-completions.ts`:
 - Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (streaming SSE + non-streaming JSON).
@@ -86,6 +110,13 @@ Compatible with `/home/me/repos/pi/packages/ai/src/api/openai-completions.ts`:
   - Every SSE stream emits a non-null `choice.finish_reason` (`"stop"`, `"tool_calls"`, or `"length"`) before `data: [DONE]`.
   - Emits `usage` (including `prompt_tokens_details.cached_tokens`) on the final/usage chunk.
   - Reads `x-session-id`, `x-session-affinity`, and `prompt_cache_key` to pin and restore DDR5 Radix Prefix Cache state.
+
+### q4pi request fields
+
+- Supply `speculate_sources` as an array of strings in a chat request. Each source is tokenized separately for suffix lookup and the optimized proposal head. Sources consume zero context positions and zero billed prompt tokens. The target verifies candidates with the full head and loaded adapter.
+- Set `x-branch-from` or the JSON field `branch_from` together with a distinct destination `x-session-id`. The header takes precedence. The server restores the longest snapshot matching the supplied prompt in the child namespace or named parent's trees. A hit in the parent shares immutable DDR5 storage with the child. New child checkpoints protect the parent during eviction. A miss prefills the supplied prompt.
+- `POST /v1/sessions/clear` with `{"session_id":"work"}` removes that session's cache namespaces across affinities and prompt keys. An empty body or `{}` clears all namespaces. The reply's `cleared` count is the number of namespaces removed. Other owners keep their shared snapshots.
+- Both the JSON completion and the final SSE usage chunk contain top-level `q4infer_stats`. `accepted` and `verified` count draft positions through the first mismatch. `suffix_drafts` counts proposed lookup tokens. `cached_tokens` is the restored prompt length. `prefill_ms` includes request preparation and cache work before generation. `decode_ms` measures generation including streamed writes during decode. `tok_per_sec` divides emitted completion tokens by that interval. `context_used` counts visible prompt plus completion tokens, and `context_capacity` reports the configured limit.
 
 ---
 

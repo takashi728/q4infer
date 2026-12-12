@@ -420,7 +420,7 @@ def verify():
     obligation(
         21,
         "model.cpp Model::build / dflash.cpp encode_flash",
-        "Tap writes use metadata-order slot i*d before calling layer(i). PLE/HC can change the wide state only after capture. KV injection appends at position with disjoint byte ranges.",
+        "Tap writes use metadata-order slot i*d before calling layer(i). PLE/HC can change the wide state only after capture. The address within a physical KV row is injective. INV-56 covers the mapping from logical time to physical rows.",
         [pos >= 0, pos < capacity, width > 0, chan >= 0, chan < width],
         And(
             (pos * width + chan) / width == pos,
@@ -829,7 +829,7 @@ def verify():
     obligation(
         43,
         "state.h Region::live / state.cpp State::save",
-        "A dense recurrence/ring is saved in full. A strided pool includes only completed periods, clipped to its allocation. All regions concatenate into disjoint snapshot intervals.",
+        "A dense recurrence is saved in full. A strided pool includes only completed periods, clipped to its allocation. All regions concatenate into disjoint snapshot intervals.",
         [pos >= 0, period > 0, stride >= 0, words >= 0, base >= 0, i >= 0, i < copied],
         And(
             copied <= words,
@@ -1012,6 +1012,71 @@ def verify():
             z.ULE(native_width, 16),
         ),
         witness=[native_width == 2**32 + 1, capacity == 64, pos == 8],
+    )
+
+
+    # For a read at slot s, a subsequent row at distance delta < rows can cross
+    # the physical end only once. This is the incremental form of t % rows.
+    rows, slot, delta, pool, start, last, prior, writer = I("rows slot gap pool start last prior writer")
+    wrap = lambda x: ite(x < rows, x, x - rows)
+    obligation(
+        54, "kernels.cu prep; model.cpp raw ring",
+        "A batched raw-key write cannot alias an older row required by a completed pool.",
+        [pool > 0, rows == ite(pool + 16 > 32, pool + 16, 32), start >= 0,
+         last >= start, last < start + 16, (last + 1) % pool == 0,
+         prior >= last + 1 - pool, prior >= 0, prior < start,
+         writer >= start, writer < start + 16, slot >= 0, slot < rows, delta == writer - prior],
+        And(delta > 0, delta < rows, wrap(slot + delta) != slot,
+            wrap(slot + delta) == (slot + delta) % rows),
+    )
+    nlive = pos % pool
+    obligation(
+        55, "state.cpp visit; kernels.cu prep",
+        "The incomplete raw tail starts exactly at the next pool's first token, including the empty boundary case.",
+        [pool > 0, pos >= 0],
+        And(pos - nlive == pos / pool * pool, nlive >= 0, nlive < pool,
+            pos - nlive + pool - 1 >= pos),
+    )
+    window, count, read, lane = I("window batch read lane")
+    begin = ite(pos + lane - window + 1 > 0, pos + lane - window + 1, 0)
+    ring = ite(capacity < window + 32, capacity, window + 32)
+    obligation(
+        56, "dflash.cpp setup_flash; kernels.cu draft_scores / draft_values",
+        "After a rejected verification at most 16 younger rows coexist with the still-readable prefix. Full-capacity clipping also preserves distinct slots.",
+        [window > 0, pos >= 0, count >= 1, count <= 16, pos + count <= capacity,
+         lane >= 0, lane < count, read >= begin, read < pos,
+         writer >= pos, writer < pos + count, slot >= 0, slot < ring],
+        And(writer - read < ring, (slot + writer - read) % ring != slot),
+    )
+    # Two cudaMemcpy spans implement the chronological ring permutation.
+    live, first_row, at = I("live first_row ring_offset")
+    first = ite(live < rows - first_row, live, rows - first_row)
+    physical = ite(at < first, first_row + at, at - first)
+    data = z.Array("ring_words", S, z.BitVecSort(32))
+    snap = z.Lambda([i], data[ite(i < first, first_row + i, i - first)])
+    offset = ite(physical >= first_row, physical - first_row, first + physical)
+    obligation(
+        57, "state.cpp visit / save_words / restore_words",
+        "Saving then restoring the two live spans recovers the exact word at every wrapped row.",
+        [rows >= 1, live >= 1, live <= rows, first_row >= 0, first_row < rows, at >= 0, at < live],
+        And(physical == (first_row + at) % rows, offset == at, snap[offset] == data[physical]),
+    )
+    seq = z.SeqSort(S)
+    chat, hints = z.Consts("chat_input hints", seq)
+    # The two request fields live in separate arrays. Priming mutates the hints
+    # entry; prefill reads the chat entry. Model the target draw as an arbitrary
+    # function of committed history, with an arbitrary competing hint proposal.
+    fields = z.Array("request_fields", S, seq)
+    fields = z.Store(fields, 0, chat)
+    primed = z.Store(fields, 1, hints)
+    target = z.Function("target_draw", seq, S)
+    proposal = z.Function("hint_draw", seq, seq, S)(primed[1], primed[0])
+    draw = target(primed[0])
+    obligation(
+        58, "chat.h index_prompt; server.cpp complete; speculate.cpp generate_step",
+        "An out-of-band proposal preserves prompt contents, length and each committed target draw.",
+        [], And(primed[0] == chat, z.Length(primed[0]) == z.Length(chat),
+                ite(proposal == draw, proposal, draw) == target(chat)),
     )
 
 

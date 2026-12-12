@@ -27,7 +27,7 @@ class Model {
     int flash_block = 0, mask_token = -1;
     std::vector<int> chain(int anchor, int count, std::span<const int> forced = {});
     std::vector<int> diffuse(int anchor, int drafts);
-    void update_shortlist(std::span<const int>);
+    void update_shortlist(std::span<const int>, bool new_request = false);
     void seed_draft(int trunk_slot = -1);
     void reset() {
         trunk.reset();
@@ -46,7 +46,8 @@ class Model {
         AttState att{};
     };
     std::vector<int> tap_layers, windows;
-    std::vector<std::pair<float *, float *>> flash_cache;
+    std::vector<FlashKV> flash_cache;
+    float *flash_scores = nullptr;
     int fheads = 0, fkv = 0, fdim = 0, frot = 0, fff = 0, ftaps = 0, fgroup = 0, fselect = 0, frank = 0;
     float feps = 0, fbase = 0;
     int *sel_runs = nullptr, *sel_ids = nullptr;

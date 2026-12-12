@@ -110,6 +110,7 @@ Model::Model(const Gguf &g, const Gguf *adapter, int cap, bool optimized_head, c
         recurrent = g.array("qwen4exp.attention.recurrent_layers");
     int interval =
         g.metadata.contains("qwen4exp.full_attention_interval") ? param("full_attention_interval") : 4;
+    int max_blocks = 0;
     for (int i = 0; i <= trunk_count; i++) {
         State &st = i == trunk_count ? draft : trunk;
         Layer l;
@@ -122,9 +123,12 @@ Model::Model(const Gguf &g, const Gguf *adapter, int cap, bool optimized_head, c
             require(ratio > 0 && ratio <= att.top && att.top % ratio == 0, "invalid QSA compression ratio");
             l.pool = int(ratio);
             size_t kv = (1 + (att.dim + 3) / 4) * att.kv;
+            max_blocks = std::max(max_blocks, cap / l.pool + 1);
+            auto half_words = (att.index_dim + 1) / 2;
             l.att = {st.alloc(cap * kv, kv), st.alloc(cap * kv, kv),
-                     st.alloc(size_t(cap) * att.index_dim, att.index_dim),
-                     st.alloc(size_t(cap / l.pool) * att.index_dim, att.index_dim, l.pool)};
+                     st.ring(std::max(32, l.pool + 16), att.index_dim, l.pool, true),
+                     reinterpret_cast<uint16_t *>(
+                         st.alloc(size_t(cap / l.pool) * half_words, half_words, l.pool))};
         }
         if (std::find(ple_layers.begin(), ple_layers.end(), i) != ple_layers.end()) {
             l.has_ple = true;
@@ -135,15 +139,20 @@ Model::Model(const Gguf &g, const Gguf *adapter, int cap, bool optimized_head, c
     last_logits = trunk.alloc(vocab);
     hidden = trunk.alloc(d * h);
     draft_hidden = draft.alloc(d * h);
-    available = size_t(96) * (d * h + sd * vh + ff * k) + size_t(cap) * 2 + 2 * vocab + 65536;
+    available = size_t(96) * (d * h + sd * vh + ff * k) + max_blocks + 2 * vocab + 65536;
     available += size_t((std::min(cap, att.top * 2) + 31) / 32) * att.heads * (att.dim + 2) +
                  2 * std::min(cap, att.top * 2);
     auto &stream = rt->s;
     stream.quant_pitch = (std::max({2 * d * h, ff * k, sd * vh, att.heads * att.dim, d * 16}) + 31) / 32;
     stream.quant = allocate(16 * stream.quant_pitch * 9);
     stream.expert_jobs = allocate(16 * k * 17);
-    if (flash_block)
-        available += size_t(fheads) * (capacity + 16) + size_t(tap_layers.size()) * d;
+    if (flash_block) {
+        available += size_t(tap_layers.size()) * d;
+        int max_span = 0;
+        for (int w : windows)
+            max_span = std::max(max_span, w ? std::min(cap, w) : cap);
+        flash_scores = allocate(size_t(flash_block) * fheads * (max_span + flash_block));
+    }
     workspace = allocate(16 * available);
     predictions = allocate(size_t(16) * vocab);
     previous_hidden = allocate(17 * d * h);
@@ -190,7 +199,7 @@ void Model::pack_rows(std::vector<int2> changes) {
     auto source = weights.at(weights.contains("output.weight") ? "output.weight" : "token_embd.weight");
     pack_proposal_rows(rt->s, source, shortlist, row_updates, update.size(), short_ids);
 }
-void Model::update_shortlist(std::span<const int> tokens) {
+void Model::update_shortlist(std::span<const int> tokens, bool new_request) {
     if (!short_ids || vocab == shortlist.rows)
         return;
     int dynamic = shortlist.rows - shortlist_base - 256;
@@ -204,6 +213,10 @@ void Model::update_shortlist(std::span<const int> tokens) {
             if (it == changes.end() || n >= frequencies[it->second])
                 changes[slot] = t;
         }
+    if (new_request)
+        for (int slot = shortlist_base; slot < shortlist_base + dynamic; ++slot)
+            if (shortlist_tokens[slot] != slot)
+                changes.try_emplace(slot, slot);
     std::vector<int2> updates;
     for (auto [slot, token] : changes)
         if (shortlist_tokens[slot] != token) {

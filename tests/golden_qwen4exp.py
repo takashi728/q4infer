@@ -145,7 +145,8 @@ def oracle(w, tokens, adapter=True, chain_from=None, top=2, features=None):
                     ),
                     first,
                 )
-                scores.append(np.maximum(iq @ pool, 0).sum() / np.sqrt(8))
+                pooled = pool.astype(np.float16).astype(np.float32)
+                scores.append(np.maximum(iq @ pooled, 0).sum() / np.sqrt(8))
             chosen = [
                 2 * int(b) + j
                 for b in sorted(
