@@ -1,5 +1,5 @@
 #pragma once
-#include "json.h"
+#include "tokenizer.h"
 #include <functional>
 namespace q4::streaming {
 using O = Json::Object;
@@ -9,42 +9,19 @@ inline void append_utf8(std::string &out, std::string &tail, std::string_view in
     tail.append(input);
     size_t i = 0;
     while (i < tail.size()) {
-        unsigned char lead = tail[i];
-        int width = lead < 0x80    ? 1
-                    : lead < 0xc2  ? 0
-                    : lead <= 0xdf ? 2
-                    : lead <= 0xef ? 3
-                    : lead <= 0xf4 ? 4
-                                   : 0;
-        int n = 1;
-        while (n < width && i + n < tail.size()) {
-            unsigned char c = tail[i + n];
-            if ((c & 0xc0) != 0x80 || (n == 1 && ((lead == 0xe0 && c < 0xa0) || (lead == 0xed && c >= 0xa0) ||
-                                                  (lead == 0xf0 && c < 0x90) || (lead == 0xf4 && c >= 0x90))))
-                break;
-            ++n;
-        }
-        if (n == width)
-            out.append(tail, i, n);
-        else if (n < width && i + n == tail.size() && !end)
+        auto scalar = read_scalar(std::string_view(tail).substr(i));
+        if (scalar.valid)
+            out.append(tail, i, scalar.bytes);
+        else if (scalar.incomplete && !end)
             break;
         else
             out += "\xef\xbf\xbd";
-        i += n;
+        i += scalar.bytes;
     }
     tail.erase(0, i);
 }
 // Carry lexical quote/escape state over arbitrary BPE fragmentation.
-struct QuoteState {
-    bool quoted = false, escaped = false;
-    void consume(char c) {
-        if (escaped)
-            escaped = false;
-        else if (quoted && c == '\\')
-            escaped = true;
-        else if (c == '"')
-            quoted = !quoted;
-    }
+struct QuoteState : QuotedString {
     size_t find(std::string_view s, std::string_view tag) const {
         QuoteState state = *this;
         for (size_t i = 0; i < s.size(); ++i) {
@@ -192,29 +169,8 @@ struct Parser {
                 return;
             delta("", true);
         }
-        bool quoted = false, escaped = false;
-        int depth = 0;
-        size_t end = begin;
-        for (; end < body.size(); end++) {
-            char c = body[end];
-            if (escaped) {
-                escaped = false;
-                continue;
-            }
-            if (quoted && c == '\\') {
-                escaped = true;
-                continue;
-            }
-            if (c == '"')
-                quoted = !quoted;
-            else if (!quoted && c == '{')
-                depth++;
-            else if (!quoted && c == '}' && --depth == 0) {
-                end++;
-                break;
-            }
-        }
-        size_t len = end - begin;
+        NamedToolBoundary arguments;
+        size_t len = arguments.consume(std::string_view(body).substr(begin));
         if (len > sent) {
             delta(body.substr(begin + sent, len - sent), false);
             sent = len;
@@ -242,6 +198,9 @@ struct Parser {
                              {"type", "function"},
                              {"function", O{{"name", name}, {"arguments", args}}}});
         index++;
+        reset_tool();
+    }
+    void reset_tool() {
         body.clear();
         name.clear();
         sent = xml_pos = 0;
@@ -290,12 +249,7 @@ struct Parser {
                     invalid = true;
                     if (name.empty())
                         text("<tool_call>" + body + "</tool_call>");
-                    tool = false;
-                    body.clear();
-                    name.clear();
-                    sent = xml_pos = 0;
-                    xml_values.clear();
-                    xml_closed = false;
+                    reset_tool();
                 }
             } else if (found == "<tool_call>") {
                 quotes = {};

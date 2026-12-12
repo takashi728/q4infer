@@ -1,5 +1,4 @@
-#include "bench_agentic.h"
-#include "tokenizer.h"
+#include "chat.h"
 #include <chrono>
 #include <algorithm>
 #include <cstring>
@@ -9,6 +8,20 @@ using namespace q4;
 using Clock = std::chrono::steady_clock;
 static double seconds(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
+}
+static double median_decode(int rounds, auto restore, auto run, auto check_output) {
+    std::vector<double> samples;
+    for (int trial = 0; trial <= rounds; ++trial) {
+        restore();
+        auto start = Clock::now();
+        auto output = run();
+        double elapsed = seconds(start);
+        check_output(output, trial);
+        if (trial)
+            samples.push_back(elapsed);
+    }
+    std::sort(samples.begin(), samples.end());
+    return samples[rounds / 2];
 }
 struct Synthetic {
     std::vector<std::shared_ptr<void>> maps;
@@ -118,6 +131,170 @@ struct Synthetic {
         require(g.tensors.size() == 912, "benchmark manifest mismatch");
     }
 };
+static void agentic_benchmark(Model &m, const Tokenizer &tok, int drafts, int limit, int rounds) {
+    using A = Json::Array;
+    using O = Json::Object;
+    Json req = Json::parse(
+        R"({"reasoning_effort":"off","tools":[{"type":"function","function":{"name":"edit","description":"Replace one exact string in a workspace file","parameters":{"type":"object","required":["path","oldText","newText"],"properties":{"path":{"type":"string"},"oldText":{"type":"string"},"newText":{"type":"string"}}}}}],"messages":[]})");
+    A messages{
+        O{{"role", "system"}, {"content", "You are a coding assistant working in a local repository."}}};
+    const std::string module =
+        "export function normalizeName(s: string) {\n  return s.trim().toLowerCase();\n}\n\n"
+        "export function displayName(s: string) {\n  return normalizeName(s) || 'anonymous';\n}\n";
+    std::vector<std::pair<std::string, std::string>> tasks{
+        {"file edit", "In src/names.ts change the fallback from 'anonymous' to 'guest'. Return the complete "
+                      "updated file only.\n" +
+                          module},
+        {"multi-hunk refactor", "Rename normalizeName to canonicalName at its declaration and call sites in "
+                                "src/names.ts. Return a unified diff including both hunks."},
+        {"JSON tool call", "Call edit to change 'guest' to 'visitor' in src/names.ts. Emit a single "
+                           "<tool_call> with a JSON object containing name and arguments."}};
+    tasks.emplace_back(
+        "shell helper edit",
+        R"SOURCE(Change the default destination from 'models' to 'weights'. Return the complete script. Keep the quoted filenames, variable names and all other lines identical.
+
+#!/usr/bin/env bash
+set -euo pipefail
+dest=${1:-models}
+quant=${2:-AD-IQ4_XS}
+name=Qwen4-35B-A3B-Uncensored
+repo=AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF
+hf download "$repo" "$name-$quant-00001-of-00002.gguf" "$name-$quant-00002-of-00002.gguf" "$name-Repair-LoRA.gguf" --local-dir "$dest"
+)SOURCE");
+    tasks.emplace_back("shell helper, raw file response",
+                       "The response will be written directly to the file. Emit only the file contents, "
+                       "starting with the shebang. "
+                       "Do not add Markdown or commentary. " +
+                           tasks.back().second);
+    PrefixCache cache;
+    size_t total_tokens = 0;
+    double total_time = 0;
+    std::mt19937_64 rng(12);
+    for (auto &[label, task] : tasks) {
+        bool fresh = label == "shell helper, raw file response";
+        if (fresh) {
+            messages = A{messages.front()};
+            std::get<O>(req.value).erase("tools");
+        }
+        std::string session = fresh ? "pi/fresh" : "pi/session";
+        messages.emplace_back(O{{"role", "user"}, {"content", task}});
+        std::get<O>(req.value)["messages"] = messages;
+        if (label == "JSON tool call")
+            std::get<O>(req.value)["tool_choice"] =
+                O{{"type", "function"}, {"function", O{{"name", "edit"}}}};
+        else
+            std::get<O>(req.value).erase("tool_choice");
+        auto fixed = tok.forced_tool_prefix(req);
+        size_t schema = 0;
+        auto ids = tok.chat(req, &schema);
+        require(ids.size() + limit <= m.capacity, "agentic benchmark context too small");
+        auto start = Clock::now();
+        size_t hit = cache.restore(m, session, ids), pos = hit;
+        if (pos < schema) {
+            prefill(m, std::span(ids).subspan(pos, schema - pos));
+            pos = schema;
+            cache.store(m, session);
+        }
+        prefill(m, std::span(ids).subspan(pos));
+        cache.store(m, session);
+        double prepare = seconds(start);
+        int steps = 0, accepted = 0;
+        auto run = [&](bool spec) {
+            Generation stats;
+            index_prompt(stats, m, tok, req, ids.size());
+            std::vector<int> tokens;
+            NamedToolBoundary boundary;
+            generate(m, {0}, rng, limit, spec ? drafts : 0, spec, stats, false, fixed, [&](int id) {
+                tokens.push_back(id);
+                if (!fixed.empty())
+                    boundary.consume(tok.decode(id));
+                return id != tok.eos && !boundary.complete;
+            });
+            steps = stats.steps;
+            accepted = stats.accepted;
+            return tokens;
+        };
+        auto baseline = run(false);
+        auto restore = [&] { cache.restore(m, session, ids); };
+        double elapsed = median_decode(
+            rounds, restore, [&] { return run(true); },
+            [&](const auto &output, int) {
+                require(output == baseline, "Pi trace token mismatch: " + label);
+            });
+        std::cout << "Pi " << label << " output " << baseline.size() << " tok/s " << baseline.size() / elapsed
+                  << " forced " << std::min<size_t>(limit, fixed.size()) << " steps " << steps << " accepted "
+                  << accepted << " cached_tokens " << hit << "/" << ids.size()
+                  << " restore+prefill+checkpoint ms " << prepare * 1000 << "\n";
+        if (!fresh) {
+            total_time += elapsed;
+            total_tokens += baseline.size();
+        }
+        std::string content;
+        for (int id : baseline)
+            if (id != tok.eos)
+                content += tok.decode(id);
+        if (fresh) {
+            auto expected = task.substr(task.find("#!/usr/bin/env bash"));
+            expected.replace(expected.find(":-models"), 8, ":-weights");
+            std::cout << "Raw shell response matches edited file "
+                      << (content == expected          ? "exactly"
+                          : content + "\n" == expected ? "except final LF"
+                                                       : "no")
+                      << "\n";
+        }
+        if (label == "JSON tool call") {
+            size_t open = content.find("<tool_call>"), close = content.find("</tool_call>", open);
+            NamedToolBoundary boundary;
+            size_t grammar_end = boundary.consume(content);
+            if (!fixed.empty() && boundary.complete)
+                close = grammar_end;
+            bool json_call = false, xml_call = false;
+            Json args;
+            if (open != content.npos && close != content.npos) {
+                auto body = content.substr(open + 11, close - open - 11);
+                try {
+                    auto call = Json::parse(body);
+                    json_call = call.text("name") == "edit" && call.has("arguments");
+                    if (json_call)
+                        args = call.at("arguments");
+                } catch (const std::exception &) {
+                    xml_call = body.find("<function=edit>") != body.npos;
+                }
+            }
+            std::cout << "Tool call emitted "
+                      << (json_call  ? "JSON"
+                          : xml_call ? "XML"
+                                     : "incomplete or absent")
+                      << "\n";
+            if (!json_call && !xml_call)
+                std::cout << "Tool response " << Json(content).dump() << "\n";
+            if (json_call) {
+                auto field = [&](std::string key) {
+                    return args.has(key) && args.at(key).value.index() == 3 ? args.text(key) : std::string{};
+                };
+                bool valid = field("path") == "src/names.ts" &&
+                             field("oldText").find("guest") != std::string::npos &&
+                             field("newText").find("visitor") != std::string::npos;
+                std::cout << "Requested edit arguments " << (valid ? "matched" : "differed") << "\n";
+                messages.emplace_back(
+                    O{{"role", "assistant"},
+                      {"content", ""},
+                      {"tool_calls", A{O{{"id", "edit-1"},
+                                         {"type", "function"},
+                                         {"function", O{{"name", "edit"}, {"arguments", args.dump()}}}}}}});
+                messages.emplace_back(O{
+                    {"role", "tool"},
+                    {"tool_call_id", "edit-1"},
+                    {"content", valid ? "Applied the requested replacement in src/names.ts."
+                                      : "Edit failed: the path or replacement did not match the request."}});
+                continue;
+            }
+        }
+        messages.emplace_back(O{{"role", "assistant"}, {"content", content}});
+    }
+    std::cout << "Pi multi-turn committed tok/s " << total_tokens / total_time << " cache snapshot MiB "
+              << cache.bytes() / (1024. * 1024.) << "\n";
+}
 int main(int argc, char **argv) try {
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::cout
@@ -129,41 +306,23 @@ int main(int argc, char **argv) try {
     cudaDeviceProp prop;
     check(cudaGetDeviceProperties(&prop, 0));
     require(prop.major == 12 && prop.minor == 0, "benchmark requires CC 12.0");
-    std::string path, adapter, companion_path, head = "optimized";
-    int length = 48, drafts = 3, rounds = 3;
-    bool profile = false, agentic = true;
-    for (int i = 1; i < argc; i++) {
-        std::string key = argv[i];
-        require(i + 1 < argc, "missing benchmark option value");
-        std::string val = argv[++i];
-        if (key == "--rounds")
-            rounds = std::stoi(val);
-        else if (key == "--agentic")
-            agentic = std::stoi(val) != 0;
-        else if (key == "--profile")
-            profile = std::stoi(val) != 0;
-        else if (key == "--model")
-            path = val;
-        else if (key == "--lora")
-            adapter = val;
-        else if (key == "--dflash")
-            companion_path = val;
-        else if (key == "--proposal-head")
-            head = val;
-        else if (key == "--drafts" || key == "--draft-tokens")
-            drafts = std::stoi(val);
-        else if (key == "--tokens")
-            length = std::stoi(val);
-        else
-            throw std::runtime_error("unknown option " + key);
-    }
+    Options args(argc, argv,
+                 {"--model", "--lora", "--dflash", "--proposal-head", "--drafts", "--draft-tokens",
+                  "--tokens", "--rounds", "--agentic", "--profile"},
+                 {"--drafts", "--draft-tokens"});
+    auto head = args.value("--proposal-head", "optimized");
+    int length = args.integer("--tokens", 48), drafts = args.integer("--draft-tokens", 3),
+        rounds = args.integer("--rounds", 3);
+    bool profile = args.integer("--profile", 0), agentic = args.integer("--agentic", 1);
+    auto path = args.value("--model");
     require(rounds > 0 && rounds <= 31, "benchmark rounds must be 1..31");
     require(drafts >= 1 && drafts <= 15, "draft count must be 1..15");
     require(length > 0 && length <= 256, "benchmark generates 1..256 tokens");
     std::cout << std::unitbuf << prop.name << " | " << (path.empty() ? "synthetic" : "published")
               << " trunk + MTP, host PLE\n";
     std::unique_ptr<Synthetic> synth;
-    std::unique_ptr<Gguf> real, lora;
+    std::unique_ptr<Gguf> real;
+    auto lora = args.value("--lora").empty() ? nullptr : args.file("--lora");
     std::unique_ptr<Tokenizer> tok;
     if (path.empty())
         synth = std::make_unique<Synthetic>();
@@ -171,8 +330,6 @@ int main(int argc, char **argv) try {
         real = std::make_unique<Gguf>(path);
         tok = std::make_unique<Tokenizer>(*real);
     }
-    if (!adapter.empty())
-        lora = std::make_unique<Gguf>(adapter);
     auto &gg = real ? *real : synth->g;
     std::vector<int> prompt = {82, 596, 9001, 764, 82, 596, 9001, 764};
     if (tok) {
@@ -193,9 +350,7 @@ int main(int argc, char **argv) try {
     size_t free0, total;
     check(cudaMemGetInfo(&free0, &total));
     require(head == "optimized" || head == "full", "invalid proposal head");
-    std::unique_ptr<Gguf> companion;
-    if (!companion_path.empty())
-        companion = std::make_unique<Gguf>(companion_path);
+    auto companion = args.value("--dflash").empty() ? nullptr : args.file("--dflash");
     std::unique_ptr<Synthetic> synthetic_flash;
     if (synth && !companion)
         synthetic_flash = std::make_unique<Synthetic>(true);
@@ -234,42 +389,25 @@ int main(int argc, char **argv) try {
         auto run = [&]() {
             std::vector<int> output;
             stats = {};
-            while (output.size() < length) {
-                int k = std::min(mode ? drafts : 0, length - 1 - int(output.size()));
-                auto next = generate_step(m, {0}, rng, k, mode == 2 || mode == 4, stats);
-                for (int t : next) {
-                    output.push_back(t);
-                    if (tok && t == tok->eos)
-                        return output;
-                }
-            }
+            generate(m, {0}, rng, length, mode ? drafts : 0, mode == 2 || mode == 4, stats, false, {},
+                     [&](int id) {
+                         output.push_back(id);
+                         return !tok || id != tok->eos;
+                     });
             return output;
         };
-        cache.restore(m, m.use_flash ? "flash" : "bench", prompt);
-        run();
-        std::vector<double> samples;
-        std::vector<int> output;
-        for (int trial = 0; trial < rounds; trial++) {
-            cache.restore(m, m.use_flash ? "flash" : "bench", prompt);
-            start = Clock::now();
-            output = run();
-            samples.push_back(seconds(start));
+        auto restore = [&] { cache.restore(m, m.use_flash ? "flash" : "bench", prompt); };
+        double elapsed = median_decode(rounds, restore, run, [&](const auto &output, int trial) {
             if (mode == 0 && trial == 0)
                 baseline = output;
             else
                 require(output == baseline, "greedy token mismatch on timed repetition");
-        }
-        std::sort(samples.begin(), samples.end());
-        double elapsed = samples[rounds / 2];
-        std::cout << (mode == 0   ? "T=1"
-                      : mode == 1 ? "MTP K=" + std::to_string(drafts)
-                                  : (mode == 2   ? "suffix + MTP K="
-                                     : mode == 3 ? "DFlash2 K="
-                                                 : "suffix + DFlash2 K=") +
-                                        std::to_string(drafts))
-                  << " tokens " << output.size() << " seconds " << elapsed << " tok/s "
-                  << output.size() / elapsed << " steps " << stats.steps << " accepted " << stats.accepted
-                  << " checked " << stats.verified << " suffix drafts " << stats.lookup_drafts << "\n";
+        });
+        static constexpr const char *labels[] = {"T=1", "MTP", "suffix + MTP", "DFlash2", "suffix + DFlash2"};
+        std::cout << labels[mode] << (mode ? " K=" + std::to_string(drafts) : "") << " tokens "
+                  << baseline.size() << " seconds " << elapsed << " tok/s " << baseline.size() / elapsed
+                  << " steps " << stats.steps << " accepted " << stats.accepted << " checked "
+                  << stats.verified << " suffix drafts " << stats.lookup_drafts << "\n";
         if (profile) {
             cache.restore(m, m.use_flash ? "flash" : "bench", prompt);
             m.profile = true;
@@ -277,7 +415,7 @@ int main(int argc, char **argv) try {
             run();
             std::cout << "CUDA event ms/output token";
             for (auto &[name, ms] : m.timings_ms)
-                std::cout << " | " << name << " " << ms / output.size();
+                std::cout << " | " << name << " " << ms / baseline.size();
             std::cout << "\n";
             m.profile = false;
         }

@@ -1,42 +1,15 @@
-#include "quant.h"
+#include "gguf.h"
 #include "unpack.cuh"
 #include <stdexcept>
 namespace q4 {
 Format format(unsigned t) {
-    switch (t) {
-    case 0:
-    case 26:
-        return {1, 4};
-    case 1:
-    case 30:
-        return {1, 2};
-    case 24:
-        return {1, 1};
-    case 2:
-        return {32, 18};
-    case 3:
-        return {32, 20};
-    case 6:
-        return {32, 22};
-    case 8:
-        return {32, 34};
-    case 12:
-        return {256, 144};
-    case 13:
-        return {256, 176};
-    case 14:
-        return {256, 210};
-    case 16:
-        return {256, 66};
-    case 17:
-        return {256, 74};
-    case 21:
-        return {256, 110};
-    case 23:
-        return {256, 136};
-    default:
+    // GGUF v3 type IDs are sparse. Zero marks unsupported encodings.
+    static constexpr unsigned bytes[] = {4,  2,  18, 20, 0, 0,   22, 0,   34, 0, 0, 0, 144, 176, 210, 0,
+                                         66, 74, 0,  0,  0, 110, 0,  136, 1,  0, 4, 0, 0,   0,   2};
+    if (t >= std::size(bytes) || !bytes[t])
         throw std::runtime_error("unknown GGUF tensor encoding " + std::to_string(t));
-    }
+    unsigned block = t < 2 || t >= 24 ? 1 : t < 12 ? 32 : 256;
+    return {block, bytes[t]};
 }
 size_t row_bytes(unsigned t, uint64_t n) {
     auto [block, bytes] = format(t);

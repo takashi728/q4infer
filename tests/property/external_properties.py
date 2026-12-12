@@ -200,14 +200,14 @@ def model_properties(exe, fixture, root):
 
 def build_properties(cxx, nvcc):
     headers = [
-        "quant.h",
+        "gguf.h",
         "unpack.cuh",
         "gpu.h",
         "model.h",
         "stream_parser.h",
         "speculate.h",
         "runtime.h",
-        "lilicorr.h",
+        "chat.h",
         "tokenizer.h",
     ]
 

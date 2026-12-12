@@ -33,6 +33,20 @@ QINLINE float float_bits(uint32_t bits) {
     __builtin_memcpy(&v, &bits, 4);
     return v;
 }
+template <class Bytes> QINLINE unsigned iq_scale(Bytes b, int g) {
+    return ((b[4 + g / 2] >> (4 * (g % 2))) & 15) | (((word(b, 2) >> (2 * g)) & 3) << 4);
+}
+template <class Bytes> QINLINE unsigned k_scale(Bytes b, int g, bool minimum) {
+    int i = g + (minimum ? 4 : 0);
+    if (g < 4)
+        return b[4 + i] & 63;
+    return ((b[8 + g] >> (minimum ? 4 : 0)) & 15) | ((b[i] >> 6) << 4);
+}
+template <class Bytes> QINLINE unsigned low_nibble(unsigned type, Bytes b, int j) {
+    if (type == 23)
+        return (b[8 + 16 * (j / 32) + j % 16] >> (4 * (j % 32 / 16))) & 15;
+    return (b[(type == 13 ? 48 : 16) + (j / 64) * 32 + j % 32] >> (4 * (j / 32 % 2))) & 15;
+}
 template <class Bytes> QINLINE float decode(unsigned t, Bytes b, int j) {
     if (t == 0 || t == 26) {
         uint32_t bits = word(b, 0) | (word(b, 2) << 16);
@@ -86,21 +100,11 @@ template <class Bytes> QINLINE float decode(unsigned t, Bytes b, int j) {
     }
     if (t == 23) {
         constexpr int levels[] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-        int g = j / 32;
-        int scale = ((b[4 + g / 2] >> (4 * (g % 2))) & 15) | (((word(b, 2) >> (2 * g)) & 3) << 4);
-        int q = (b[8 + 16 * g + (j % 16)] >> (4 * ((j % 32) / 16))) & 15;
-        return d * (scale - 32) * levels[q];
+        return d * (int(iq_scale(b, j / 32)) - 32) * levels[low_nibble(t, b, j)];
     }
     if (t == 12 || t == 13) {
-        int g = j / 32, sc, mn;
-        if (g < 4) {
-            sc = b[4 + g] & 63;
-            mn = b[8 + g] & 63;
-        } else {
-            sc = (b[8 + g] & 15) | ((b[g] >> 6) << 4);
-            mn = (b[8 + g] >> 4) | ((b[4 + g] >> 6) << 4);
-        }
-        int q = (b[(t == 12 ? 16 : 48) + (j / 64) * 32 + j % 32] >> (4 * (g % 2))) & 15;
+        int g = j / 32, sc = k_scale(b, g, false), mn = k_scale(b, g, true);
+        int q = low_nibble(t, b, j);
         if (t == 13)
             q |= ((b[16 + j % 32] >> g) & 1) << 4;
         return d * sc * q - half_value(word(b, 2)) * mn;

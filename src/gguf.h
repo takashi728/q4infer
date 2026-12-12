@@ -1,10 +1,19 @@
 #pragma once
-#include "quant.h"
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <vector>
 #include <map>
 #include <memory>
 #include <string>
 #include <variant>
 namespace q4 {
+struct Format {
+    unsigned block, bytes;
+};
+Format format(unsigned type);
+size_t row_bytes(unsigned type, uint64_t columns);
+std::vector<float> unpack(unsigned type, std::span<const uint8_t> row, size_t columns);
 using Meta = std::variant<uint64_t, double, std::string, std::vector<uint64_t>, std::vector<double>,
                           std::vector<std::string>>;
 struct Tensor {

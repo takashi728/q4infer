@@ -71,22 +71,17 @@ struct Reader {
         auto elem = get<uint32_t>();
         auto n = get<uint64_t>();
         require(n <= bytes.size() - pos && n <= 10000000, "invalid GGUF array length");
-        if (elem == 8) {
-            std::vector<std::string> v;
+        auto array = [&](auto read) -> Meta {
+            std::vector<decltype(read())> values;
             while (n--)
-                v.push_back(str());
-            return v;
-        }
-        if (elem == 6 || elem == 12) {
-            std::vector<double> v;
-            while (n--)
-                v.push_back(elem == 6 ? get<float>() : get<double>());
-            return v;
-        }
-        std::vector<uint64_t> v;
-        while (n--)
-            v.push_back(integral(elem));
-        return v;
+                values.push_back(read());
+            return values;
+        };
+        if (elem == 8)
+            return array([&] { return str(); });
+        if (elem == 6 || elem == 12)
+            return array([&] { return elem == 6 ? get<float>() : get<double>(); });
+        return array([&] { return integral(elem); });
     }
 };
 uint64_t val(const auto &m, const std::string &k, uint64_t fallback) {

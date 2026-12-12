@@ -179,7 +179,7 @@ def verify():
     h = z.Int("hc")
     obligation(
         6,
-        "kernels.cu low / collapse / scatter",
+        "kernels.cu hc_low / mix / combine",
         "Mean of h identical gated contributions recovers that contribution. For zero inject exp(0)=1 and the residual receives exactly one copy of the block output (real arithmetic).",
         [h >= 1, h <= 16],
         And((h * term) / h == term, x + 2 / (z.RealVal(1) + 1) * w == x + w),
@@ -408,7 +408,7 @@ def verify():
     gathered = step(weights[routes[idx1]], inputs[idx2])
     obligation(
         20,
-        "kernels.cu top / expert_jobs / gate_pair",
+        "kernels.cu top / expert_jobs / integer_projection",
         "Score descending then ID ascending defines a strict total order. For any job member, first-occurrence weight fetch and original slot activation give the same deterministic projection as a separate fetch. Scatter writes that result to the original slot.",
         [idx1 != idx2, routes[idx1] == routes[idx2]],
         And(
@@ -454,7 +454,7 @@ def verify():
     )
     obligation(
         24,
-        "model.cpp Model::build readout",
+        "model.cpp Model::readout",
         "Verify uses neither draft nor chain branch. Full vocabulary projection includes the configured LoRA residual for either proposal head.",
         [z.Not(draft), z.Not(chain)],
         read == logits + ite(adapter, repair, 0),
@@ -842,7 +842,7 @@ def verify():
     )
     obligation(
         44,
-        "server.cpp complete / bench_agentic.cpp agentic_benchmark",
+        "server.cpp complete / bench.cpp agentic_benchmark",
         "Output is charged through the terminal token. A prefix snapshot is eligible only when the target consumed exactly the visible prompt plus completion. Reported cached tokens never exceed prompt length.",
         [
             prompt > 0,

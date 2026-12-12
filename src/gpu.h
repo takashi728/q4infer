@@ -36,7 +36,7 @@ void project(Stream, Matrix, const float *, float *, int groups = 1, const int *
              bool grouped_input = false, bool reuse = false);
 void embedding(Stream, Matrix, const int *id, float *, int streams);
 void norm(Stream, const float *, const float *, float *, int width, int groups, float eps,
-          bool shared = false);
+          bool shared = false, const float *gate = nullptr);
 void hc_low(Stream, float *, int, int);
 void mix(Stream, const float *, const float *, float *, int, int);
 void combine(Stream, float *, const float *, const float *, int, int);
@@ -57,7 +57,6 @@ struct DeltaJournal {
 };
 void delta(Stream, const float *, const float *, const float *, const float *, const float *, float *,
            float *, int, int, int, float, DeltaJournal journal = {}, bool replay = false);
-void sigmoid_product(Stream, float *, const float *, int);
 void ple_gate(Stream, const float *, const float *, const float *, float *, int, int);
 void ple_add(Stream, float *, const float *, const float *, int);
 void copy_embedding_pair(Stream, const float *, const float *, float *, int, int);
@@ -103,4 +102,19 @@ void advance_chain(Stream, const int *, int *, int *, int, int);
 void sample_sorted(Stream, const float *, int, const double *, int *, int *, double *, double *, int *);
 
 void pack_proposal_rows(Stream, Matrix, Matrix, const int2 *, int, int *);
+struct Lattice {
+    int width = 0, top = 0, heads = 0, layers = 0, mlp = 0, factors = 0;
+    float epsilon = 0, scale = 0;
+    size_t pitch = 0;
+    float *workspace = nullptr, *context = nullptr;
+};
+void lattice_inputs(Stream source, Stream nodes, Lattice, const float *logits, int vocab, const int *cand,
+                    const int *map, Matrix emb, const float *hidden, const int *pos, const float *gain,
+                    const float *bias, float *features, float *tokens, float *passes, float *anchor, int d);
+void lattice_positions(Stream, Lattice, Matrix slots, Matrix ranks, const float *a, const float *b, float *x);
+void bias_activation(Stream, float *, const float *, int, bool);
+void lattice_attention(Stream, Lattice, const float *, const float *, float *);
+void lattice_factors(Stream, const float *, const float *, float *, int);
+void lattice_walk(Stream, Lattice, const float *, const float *, const float *, const int *, const int *,
+                  int *);
 } // namespace q4

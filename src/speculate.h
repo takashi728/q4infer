@@ -41,11 +41,34 @@ struct Generation {
 void prefill(Model &, std::span<const int>, bool with_mtp = true);
 std::vector<int> generate_step(Model &, Sampling, std::mt19937_64 &, int drafts, bool hybrid, Generation &,
                                bool keep_draft = false);
+// Emit committed tokens until the consumer stops or the budget runs out.
+template <class Emit>
+int generate(Model &m, Sampling opt, std::mt19937_64 &rng, int limit, int drafts, bool lookup,
+             Generation &stats, bool keep_draft, std::span<const int> fixed, Emit emit) {
+    int count = 0;
+    auto literal = fixed.first(std::min<size_t>(fixed.size(), limit));
+    if (!literal.empty())
+        prefill(m, literal, drafts > 0);
+    for (int token : literal) {
+        ++count;
+        if (!emit(token))
+            return count;
+    }
+    while (count < limit) {
+        auto batch =
+            generate_step(m, opt, rng, std::min(drafts, limit - count - 1), lookup, stats, keep_draft);
+        for (int token : batch) {
+            ++count;
+            if (!emit(token))
+                return count;
+        }
+    }
+    return count;
+}
 struct PrefixCache {
     struct Entry {
         Snapshot trunk, draft;
         size_t bytes;
-        uint64_t stamp;
     };
     struct Node {
         std::vector<int> edge;
@@ -62,6 +85,11 @@ struct PrefixCache {
     Entry *find(const std::string &, std::span<const int>);
     size_t budget, used = 0;
     uint64_t clock = 0;
-    std::map<std::string, Node> sessions;
+    struct Session {
+        Node root;
+        size_t bytes = 0;
+        uint64_t stamp = 0;
+    };
+    std::map<std::string, Session> sessions;
 };
 } // namespace q4

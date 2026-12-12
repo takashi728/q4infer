@@ -5,6 +5,31 @@
 #include <cstdlib>
 #include <string_view>
 namespace q4 {
+// Decode one scalar or report how much of a well-formed prefix was consumed.
+struct Utf8Scalar {
+    unsigned value;
+    int bytes;
+    bool valid, incomplete;
+};
+inline Utf8Scalar read_scalar(std::string_view input) {
+    unsigned lead = uint8_t(input.front());
+    if (lead < 128)
+        return {lead, 1, true, false};
+    if (lead < 0xc2 || lead > 0xf4)
+        return {0, 1, false, false};
+    int width = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+    unsigned value = lead & ((1u << (7 - width)) - 1);
+    for (int i = 1; i < width; ++i) {
+        if (i == input.size())
+            return {0, i, false, true};
+        unsigned c = uint8_t(input[i]);
+        if ((c & 0xc0) != 0x80 || (i == 1 && ((lead == 0xe0 && c < 0xa0) || (lead == 0xed && c >= 0xa0) ||
+                                              (lead == 0xf0 && c < 0x90) || (lead == 0xf4 && c >= 0x90))))
+            return {0, i, false, false};
+        value = (value << 6) | (c & 63);
+    }
+    return {value, width, true, false};
+}
 inline std::string utf8(unsigned c) {
     require(c <= 0x10ffff && !(c >= 0xd800 && c <= 0xdfff), "invalid Unicode scalar");
     if (c < 128)
@@ -83,18 +108,10 @@ inline std::string Json::dump(bool spaced) const {
             } else if (c < 128)
                 s += char(c);
             else {
-                size_t n = c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
-                bool ok = c >= 0xc2 && c <= 0xf4 && n <= input.size() - i;
-                for (size_t j = 1; ok && j < n; j++)
-                    ok = (uint8_t(input[i + j]) & 0xc0) == 0x80;
-                if (ok) {
-                    auto second = uint8_t(input[i + 1]);
-                    ok = !(c == 0xe0 && second < 0xa0 || c == 0xed && second >= 0xa0 ||
-                           c == 0xf0 && second < 0x90 || c == 0xf4 && second >= 0x90);
-                }
-                if (ok) {
-                    s.append(input, i, n);
-                    i += n - 1;
+                auto scalar = read_scalar(std::string_view(input).substr(i));
+                if (scalar.valid) {
+                    s.append(input, i, scalar.bytes);
+                    i += scalar.bytes - 1;
                 } else
                     s += "\xef\xbf\xbd";
             }
@@ -185,38 +202,29 @@ inline Json Json::parse(std::string_view input) {
             require(!s.empty(), "missing JSON value");
             if (s.front() == '"')
                 return string();
-            if (eat('{')) {
-                Object o;
-                std::vector<std::string> order;
+            bool object = s.front() == '{';
+            if (object || s.front() == '[') {
+                s.remove_prefix(1);
+                char close = object ? '}' : ']';
+                Json result = object ? Json(Object{}) : Json(Array{});
                 ws();
-                if (!eat('}')) {
-                    do {
+                if (eat(close))
+                    return result;
+                do {
+                    if (object) {
                         ws();
                         auto key = string();
-                        order.push_back(key);
                         ws();
                         require(eat(':'), "expected colon");
-                        auto v = read(depth + 1);
-                        require(o.emplace(key, std::move(v)).second, "duplicate JSON key");
-                        ws();
-                    } while (eat(','));
-                    require(eat('}'), "unterminated object");
-                }
-                Json object(std::move(o));
-                object.key_order = std::move(order);
-                return object;
-            }
-            if (eat('[')) {
-                Array a;
-                ws();
-                if (!eat(']')) {
-                    do {
-                        a.push_back(read(depth + 1));
-                        ws();
-                    } while (eat(','));
-                    require(eat(']'), "unterminated array");
-                }
-                return a;
+                        auto &fields = std::get<Object>(result.value);
+                        require(fields.emplace(key, read(depth + 1)).second, "duplicate JSON key");
+                        result.key_order.push_back(std::move(key));
+                    } else
+                        std::get<Array>(result.value).push_back(read(depth + 1));
+                    ws();
+                } while (eat(','));
+                require(eat(close), "unterminated JSON container");
+                return result;
             }
             for (auto [name, v] :
                  {std::pair<std::string_view, Json>{"true", true}, {"false", false}, {"null", nullptr}})

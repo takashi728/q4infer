@@ -1,39 +1,48 @@
 #include "tokenizer.h"
+#include <array>
 #include <regex>
 #include <algorithm>
-#include <cwctype>
-#include <locale.h>
 #include <queue>
 namespace q4 {
 namespace {
-struct Rune {
-    uint32_t c;
-    int bytes;
-};
-Rune rune(std::string_view s) {
+Utf8Scalar rune(std::string_view s) {
     require(!s.empty(), "truncated UTF-8");
-    uint8_t c = s[0];
-    if (c < 128)
-        return {c, 1};
-    int n = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : 2;
-    require(c >= 0xc2 && c <= 0xf4 && s.size() >= n, "invalid UTF-8");
-    unsigned v = c & ((1 << (7 - n)) - 1);
-    for (int j = 1; j < n; j++) {
-        require((s[j] & 0xc0) == 0x80, "invalid UTF-8 continuation");
-        v = (v << 6) | (s[j] & 63);
-    }
-    require(v < 0x110000 && !(v >= 0xd800 && v <= 0xdfff) && (n == 2 || v >= (n == 3 ? 2048 : 65536)),
-            "invalid UTF-8 scalar");
-    return {v, n};
+    auto scalar = read_scalar(s);
+    require(scalar.valid, "invalid UTF-8 scalar");
+    return scalar;
 }
 struct Range {
     uint32_t start, end;
     char category;
 };
 // Unicode general categories L, M, N and White_Space, independent of locale.
-constexpr Range ranges[] = {
+constexpr std::string_view encoded_ranges =
 #include "unicode_ranges.inc"
-};
+    ;
+constexpr auto ranges = [] {
+    std::array<Range, 1152> result{};
+    size_t offset = 0;
+    auto nibble = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+    auto integer = [&] {
+        unsigned value = 0, byte;
+        for (int shift = 0;; shift += 7) {
+            byte = nibble(encoded_ranges.at(offset)) * 16 + nibble(encoded_ranges.at(offset + 1));
+            offset += 2;
+            value |= (byte & 127) << shift;
+            if (byte < 128)
+                return value;
+        }
+    };
+    unsigned next = 0;
+    for (auto &range : result) {
+        unsigned first = next + integer(), packed = integer();
+        range = {first, first + (packed >> 2), "LMNS"[packed & 3]};
+        next = range.end + 1;
+    }
+    if (offset != encoded_ranges.size())
+        throw "invalid Unicode range table";
+    return result;
+}();
 char category(unsigned c) {
     auto it = std::lower_bound(std::begin(ranges), std::end(ranges), c,
                                [](Range r, unsigned key) { return r.end < key; });
@@ -48,18 +57,18 @@ size_t piece_length(std::string_view s) {
                 return end.size();
         }
     auto first = rune(s);
-    char cat = category(first.c);
+    char cat = category(first.value);
     size_t at = 0;
     auto group = [&](std::string_view cats) {
         while (at < s.size()) {
             auto r = rune(s.substr(at));
-            if (cats.find(category(r.c)) == cats.npos)
+            if (cats.find(category(r.value)) == cats.npos)
                 break;
             at += r.bytes;
         }
     };
-    if (cat != 'L' && cat != 'N' && first.c != '\r' && first.c != '\n' && s.size() > first.bytes) {
-        auto next = category(rune(s.substr(first.bytes)).c);
+    if (cat != 'L' && cat != 'N' && first.value != '\r' && first.value != '\n' && s.size() > first.bytes) {
+        auto next = category(rune(s.substr(first.bytes)).value);
         if (next == 'L' || next == 'M')
             at = first.bytes;
     }
@@ -68,7 +77,7 @@ size_t piece_length(std::string_view s) {
         return at;
     if (cat == 'N')
         return first.bytes;
-    if (first.c == ' ' && s.size() > 1 && category(rune(s.substr(1)).c) == 'P')
+    if (first.value == ' ' && s.size() > 1 && category(rune(s.substr(1)).value) == 'P')
         at = 1;
     group("P");
     if (at) {
@@ -79,11 +88,11 @@ size_t piece_length(std::string_view s) {
     size_t last_newline = 0, previous = 0;
     while (at < s.size()) {
         auto r = rune(s.substr(at));
-        if (category(r.c) != 'S')
+        if (category(r.value) != 'S')
             break;
         previous = at;
         at += r.bytes;
-        if (r.c == '\n' || r.c == '\r')
+        if (r.value == '\n' || r.value == '\r')
             last_newline = at;
     }
     return last_newline ? last_newline : at < s.size() && previous ? previous : at;
@@ -130,11 +139,11 @@ Tokenizer::Tokenizer(const Gguf &g) : eos(g.integer("tokenizer.ggml.eos_token_id
         while (!v.empty()) {
             auto r = rune(v);
             v.remove_prefix(r.bytes);
-            if (!byte.contains(r.c)) {
+            if (!byte.contains(r.value)) {
                 raw.clear();
                 break;
             }
-            raw += byte.at(r.c);
+            raw += byte.at(r.value);
         }
         decoded.push_back(raw);
         if (!raw.empty())
@@ -279,6 +288,17 @@ std::vector<int> Tokenizer::edit_sources(const Json &req, size_t budget) const {
     }
     return tokens;
 }
+void Tokenizer::append(std::vector<int> &out, std::string_view text, bool marker) const {
+    if (marker) {
+        auto it = special.find(std::string(text));
+        if (it != special.end()) {
+            out.push_back(it->second);
+            return;
+        }
+    }
+    auto ids = encode(text);
+    out.insert(out.end(), ids.begin(), ids.end());
+}
 std::vector<int> Tokenizer::forced_tool_prefix(const Json &req) const {
     if (!req.has("tool_choice") || !req.has("tools"))
         return {};
@@ -296,18 +316,9 @@ std::vector<int> Tokenizer::forced_tool_prefix(const Json &req) const {
             function = &tool.at("function");
     require(function && !name.empty(), "unknown required tool");
     std::vector<int> result;
-    auto marker = [&](std::string text) {
-        auto it = special.find(text);
-        if (it != special.end())
-            result.push_back(it->second);
-        else {
-            auto ids = encode(text);
-            result.insert(result.end(), ids.begin(), ids.end());
-        }
-    };
     if (reasoning_effort(req) != "off")
-        marker("</think>");
-    marker("<tool_call>");
+        append(result, "</think>", true);
+    append(result, "<tool_call>", true);
     std::string literal = "\n{\"name\": " + Json(name).dump() + ", \"arguments\": {";
     if (function->has("parameters")) {
         auto &schema = function->at("parameters");
@@ -322,16 +333,15 @@ std::vector<int> Tokenizer::forced_tool_prefix(const Json &req) const {
             }
         }
     }
-    auto body = encode(literal);
-    result.insert(result.end(), body.begin(), body.end());
+    append(result, literal);
     return result;
 }
 std::vector<std::vector<int>> Tokenizer::tool_literals(const Json &req) const {
     std::vector<std::vector<int>> literals;
     if (!req.has("tools"))
         return literals;
-    auto marker = special.find("<tool_call>");
-    auto start = marker == special.end() ? encode("<tool_call>") : std::vector<int>{marker->second};
+    std::vector<int> start;
+    append(start, "<tool_call>", true);
     for (auto &tool : req.at("tools").array()) {
         auto &f = tool.has("function") ? tool.at("function") : tool;
         auto name = f.text("name");
@@ -341,24 +351,15 @@ std::vector<std::vector<int>> Tokenizer::tool_literals(const Json &req) const {
                           "\n{\"name\": " + Json(name).dump() + ", \"arguments\": {",
                           "\n{\"name\":" + Json(name).dump() + ",\"arguments\":{"}) {
             auto &ids = literals.emplace_back(start);
-            auto tail = encode(text);
-            ids.insert(ids.end(), tail.begin(), tail.end());
+            append(ids, text);
         }
     }
     return literals;
 }
 std::vector<int> Tokenizer::chat(const Json &req, size_t *schema_end) const {
     std::vector<int> out;
-    auto plain = [&](std::string_view str) {
-        auto v = encode(str);
-        out.insert(out.end(), v.begin(), v.end());
-    };
-    auto tag = [&](std::string s) {
-        if (special.contains(s))
-            out.push_back(special.at(s));
-        else
-            plain(s);
-    };
+    auto plain = [&](std::string_view text) { append(out, text); };
+    auto tag = [&](std::string_view text) { append(out, text, true); };
     auto begin = [&](std::string role) {
         tag("<|im_start|>");
         plain(role + "\n");

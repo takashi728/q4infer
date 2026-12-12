@@ -1,3 +1,4 @@
+#include <cub/block/block_radix_sort.cuh>
 #include "gpu.h"
 #include <cuda_fp16.h>
 #include "unpack.cuh"
@@ -8,6 +9,14 @@ int grid(int n) { return (n + threads - 1) / threads; }
 __device__ int tid() { return blockIdx.x * blockDim.x + threadIdx.x; }
 __device__ float sig(float x) { return 1.f / (1.f + expf(-x)); }
 __device__ float silu(float x) { return x * sig(x); }
+template <class F> __global__ void elementwise(int n, size_t stride, F apply) {
+    int i = tid();
+    if (i < n)
+        apply(i, blockIdx.z * stride);
+}
+template <class F> void for_elements(Stream s, int n, F apply) {
+    elementwise<<<dim3(grid(n), 1, s.count), threads, 0, s.handle>>>(n, s.stride, apply);
+}
 __global__ void tile_bytes(const uint8_t *src, uint8_t *dst, int rowbytes, int tile, int bytes, size_t size) {
     for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < size;
          i += size_t(blockDim.x) * gridDim.x) {
@@ -26,6 +35,9 @@ __device__ const uint8_t *start(Matrix m, size_t row, int block) {
 __device__ size_t quartet(Matrix m, size_t row, int col) {
     return ((row / 8 * (m.cols / 32) + col / 32) * 8 + row % 8) * 8 + col % 32 / 4;
 }
+__host__ __device__ constexpr unsigned meta_bytes(int type) {
+    return type == 8 || type == 2 ? 2 : type == 23 ? 10 : 20;
+}
 __global__ void repack_quads(Matrix m, const uint8_t *src, size_t first, size_t rows) {
     size_t quads = rows * (m.cols / 4);
     for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < quads;
@@ -41,11 +53,7 @@ __global__ void repack_quads(Matrix m, const uint8_t *src, size_t first, size_t 
         } else {
             unsigned nibbles = 0, hi = 0;
             for (int i = 0; i < 4; i++) {
-                int at = j + i, q;
-                if (m.type == 23)
-                    q = (b[8 + 16 * g + at % 16] >> (4 * (at % 32 / 16))) & 15;
-                else
-                    q = (b[(m.type == 13 ? 48 : 16) + at / 64 * 32 + at % 32] >> (4 * (g % 2))) & 15;
+                int at = j + i, q = low_nibble(m.type, b, at);
                 nibbles |= q << (4 * i);
                 if (m.type == 13)
                     hi |= ((b[16 + at % 32] >> g) & 1) << i;
@@ -59,65 +67,24 @@ __global__ void repack_quads(Matrix m, const uint8_t *src, size_t first, size_t 
         }
         if (!(col % 32)) {
             size_t block = (row + first) * (m.cols / m.block) + col / m.block;
-            uint8_t *meta = (uint8_t *)m.scales + block * (m.type == 8 ? 2 : m.type == 23 ? 10 : 20);
+            uint8_t *meta = (uint8_t *)m.scales + block * meta_bytes(m.type);
             if (g == 0) {
                 meta[0] = b[0];
                 meta[1] = b[1];
             }
             if (m.type == 23) {
-                int sc = ((b[4 + g / 2] >> (4 * (g % 2))) & 15) | (((word(b, 2) >> (2 * g)) & 3) << 4);
+                int sc = iq_scale(b, g);
                 meta[2 + g] = uint8_t(sc - 32);
             } else if (m.type != 8) {
                 if (g == 0) {
                     meta[2] = b[2];
                     meta[3] = b[3];
                 }
-                meta[4 + g] = g < 4 ? b[4 + g] & 63 : (b[8 + g] & 15) | ((b[g] >> 6) << 4);
-                meta[12 + g] = g < 4 ? b[8 + g] & 63 : (b[8 + g] >> 4) | ((b[4 + g] >> 6) << 4);
+                meta[4 + g] = k_scale(b, g, false);
+                meta[12 + g] = k_scale(b, g, true);
             }
         }
     }
-}
-__device__ int iq_level(unsigned x) {
-    // Four packed groups of four signed 8-bit reconstruction levels.
-    unsigned v = x < 4 ? 0xbfad9881u : x < 8 ? 0xf6eaddcfu : x < 12 ? 0x26190d01u : 0x71594535u;
-    return int8_t(v >> (8 * (x & 3)));
-}
-template <int T> __device__ float4 coefficients(Matrix m, size_t row, int col) {
-    size_t idx = quartet(m, row, col), sc = row * (m.cols / 32) + col / 32;
-    uint32_t bits;
-    if constexpr (T == 8)
-        bits = ((const uint32_t *)m.data)[idx];
-    else
-        bits = ((const uint16_t *)m.data)[idx];
-    int high = 0;
-    if constexpr (T == 13)
-        high = (m.high[idx / 2] >> (4 * (idx % 2))) & 15;
-    auto meta = m.scales + (T == 8 || T == 2 ? sc * 2 : sc / 8 * (T == 23 ? 10 : 20));
-    float scale = half_value(word(meta, 0)), offset = 0;
-    if constexpr (T == 12 || T == 13) {
-        scale *= meta[4 + sc % 8];
-        offset = -half_value(word(meta, 2)) * meta[12 + sc % 8];
-    } else if constexpr (T == 23)
-        scale *= int8_t(meta[2 + sc % 8]);
-    float4 result;
-#pragma unroll
-    for (int i = 0; i < 4; i++) {
-        int q;
-        if constexpr (T == 8)
-            q = int8_t(bits >> (8 * i));
-        else {
-            q = (bits >> (4 * i)) & 15;
-            if constexpr (T == 2)
-                q -= 8;
-            else if constexpr (T == 23)
-                q = iq_level(q);
-            else if constexpr (T == 13)
-                q |= ((high >> i) & 1) << 4;
-        }
-        reinterpret_cast<float *>(&result)[i] = scale * q + offset;
-    }
-    return result;
 }
 // A warp quantizes one 32-element activation block. The half2 holds the
 // Q8_1 multiplier and scaled sum used by affine K-block weight formats.
@@ -145,9 +112,15 @@ __global__ void quantize_activation(const float *x, Activation *out, int width, 
     if (!lane)
         a.ds = __floats2half2_rn(d, d * sum);
 }
+struct ExpertSlot {
+    uint16_t token, group;
+};
+__device__ int2 coordinates(const ExpertSlot *slots, int token, int group) {
+    return slots ? make_int2(slots[token].token, slots[token].group) : make_int2(token, group);
+}
 struct ExpertJob {
     int count;
-    int slots[16];
+    ExpertSlot slots[16];
 };
 // First occurrence owns each expert. Other occurrences contribute input and
 // output coordinates to that job, without any host readback of the route.
@@ -175,7 +148,7 @@ __global__ void expert_jobs(const int *ids, int groups, int count, size_t stride
                     j.count = 0;
                     return;
                 }
-                j.slots[n++] = slot;
+                j.slots[n++] = {uint16_t(t), uint16_t(by_token[t])};
             }
         j.count = n;
     }
@@ -196,119 +169,104 @@ __device__ unsigned expand_weights(unsigned nib, int high, int type) {
         separated |= ((unsigned(high & 15) * 0x00204081u) & 0x01010101u) << 4;
     return separated;
 }
-template <int T> __device__ unsigned signed_weights(Matrix m, size_t row, int col) {
+__device__ __forceinline__ unsigned signed_weights(int type, Matrix m, size_t row, int col) {
     size_t i = quartet(m, row, col);
-    if constexpr (T == 8)
+    if (type == 8)
         return reinterpret_cast<const unsigned *>(m.data)[i];
     unsigned v = reinterpret_cast<const unsigned short *>(m.data)[i];
-    int high = T == 13 ? (m.high[i / 2] >> (4 * (i % 2))) : 0;
-    return expand_weights(v, high, T);
+    int high = type == 13 ? (m.high[i / 2] >> (4 * (i % 2))) : 0;
+    return expand_weights(v, high, type);
 }
-template <int T> __device__ float2 weight_scale(Matrix m, size_t row, int col) {
+__device__ __forceinline__ float2 weight_scale(int type, Matrix m, size_t row, int col) {
     size_t sc = row * (m.cols / 32) + col / 32;
-    auto meta = m.scales + ((T == 8 || T == 2) ? sc * 2 : sc / 8 * (T == 23 ? 10 : 20));
+    auto meta = m.scales + (type == 8 || type == 2 ? sc : sc / 8) * meta_bytes(type);
     float scale = __half2float(*reinterpret_cast<const __half *>(meta)), offset = 0;
-    if constexpr (T == 23)
+    if (type == 23)
         scale *= int8_t(meta[2 + sc % 8]);
-    if constexpr (T == 12 || T == 13) {
+    if (type == 12 || type == 13) {
         scale *= meta[4 + sc % 8];
         offset = -__half2float(*reinterpret_cast<const __half *>(meta + 2)) * meta[12 + sc % 8];
     }
     return {scale, offset};
 }
-template <int T, int B, int Group>
-__device__ void gate_pair_rows(Matrix gate, Matrix up, const Activation *act, float *out, int width,
-                               int groups, bool merged, int expert, int n, size_t stride, size_t pitch,
-                               const int *slots, int group, float *partial) {
-    constexpr int rows = 64 / Group;
-    int half = threadIdx.x / 64, local = threadIdx.x % 64 / Group, r = blockIdx.x * rows + local,
-        lane = threadIdx.x % Group;
-    Matrix m = half ? up : gate;
-    size_t row = size_t(expert) * m.rows + r + int(half && merged) * width;
-    int samples[B], outs[B];
+// Scalar reads, floating-point GEMV and integer MMA share the same packed format.
+__device__ __forceinline__ float4 coefficients(int type, Matrix m, size_t row, int col) {
+    auto packed = signed_weights(type, m, row, col);
+    auto scale = weight_scale(type, m, row, col);
+    float4 v;
 #pragma unroll
-    for (int b = 0; b < B; b++) {
-        int slot = slots && b < n ? slots[b] : b * groups + group;
-        samples[b] = slot / groups * int(pitch);
-        outs[b] = slot / groups * int(stride) + slot % groups * width;
-    }
-    float sums[B] = {};
-    for (int col = lane * 32; col < m.cols; col += Group * 32) {
-        auto ix = quartet(m, row, col);
-        auto ptr = reinterpret_cast<const uint4 *>(m.data + (T == 8 ? 4 : 2) * ix);
-        uint4 bits = ptr[0], upper;
-        if constexpr (T == 8)
-            upper = ptr[1];
-        int high = T == 13 ? reinterpret_cast<const int *>(m.high)[ix / 8] : 0;
-        int values[8];
-#pragma unroll
-        for (int j = 0; j < 8; j++) {
-            if constexpr (T == 8)
-                values[j] =
-                    j < 4 ? reinterpret_cast<int *>(&bits)[j] : reinterpret_cast<int *>(&upper)[j - 4];
-            else
-                values[j] = expand_weights(reinterpret_cast<unsigned *>(&bits)[j / 2] >> (16 * (j % 2)),
-                                           high >> (4 * j), T);
-        }
-        auto scale = weight_scale<T>(m, row, col);
-#pragma unroll
-        for (int b = 0; b < B; b++)
-            if (b < n) {
-                auto &x = act[samples[b] + col / 32];
-                int dot = 0;
-#pragma unroll
-                for (int j = 0; j < 8; j++)
-                    dot = __dp4a(values[j], x.words[j], dot);
-                auto ds = __half22float2(x.ds);
-                sums[b] = fmaf(dot, ds.x * scale.x, sums[b]);
-                if constexpr (T == 12 || T == 13)
-                    sums[b] = fmaf(scale.y, ds.y, sums[b]);
-            }
-    }
-#pragma unroll
-    for (int b = 0; b < B; b++)
-        if (b < n) {
-            float v = sums[b];
-            for (int bit = Group / 2; bit; bit /= 2)
-                v += __shfl_down_sync(~0u, v, bit, Group);
-            if (!lane && !half)
-                partial[local * B + b] = silu(v);
-            sums[b] = v;
-        }
-    __syncthreads();
-    if (half && !lane) {
-#pragma unroll
-        for (int b = 0; b < B; b++)
-            if (b < n)
-                out[outs[b] + r] = partial[local * B + b] * sums[b];
+    for (int i = 0; i < 4; ++i)
+        reinterpret_cast<float *>(&v)[i] = scale.x * int8_t(packed >> (i * 8)) + scale.y;
+    return v;
+}
+template <class F> decltype(auto) packed_format(int type, F f) {
+    switch (type) {
+    case 2:
+        return f.template operator()<2>();
+    case 8:
+        return f.template operator()<8>();
+    case 12:
+        return f.template operator()<12>();
+    case 13:
+        return f.template operator()<13>();
+    case 23:
+        return f.template operator()<23>();
+    default:
+        throw std::runtime_error("unsupported packed weight format");
     }
 }
-template <int T, int Group>
-__global__ void gate_pair(Matrix gate, Matrix up, const Activation *act, const int *ids, float *out,
-                          int width, int groups, bool merged, int count, size_t stride, size_t pitch,
-                          const ExpertJob *jobs) {
-    __shared__ float partial[16 * (64 / Group)];
-    int job = blockIdx.y;
-    int n = (ids && count > 1) ? jobs[job].count : count;
-    if (!n)
-        return;
-    int ex = ids ? ids[job / groups * stride + job % groups] : 0;
-    auto slots = ids && count > 1 ? jobs[job].slots : nullptr;
-#define ROWS(B)                                                                                              \
-    gate_pair_rows<T, B, Group>(gate, up, act, out, width, groups, merged, ex, n, stride, pitch, slots,      \
-                                job % groups, partial)
-    if (n == 1) {
-        ROWS(1);
-    } else if (n <= 2) {
-        ROWS(2);
-    } else if (n <= 4) {
-        ROWS(4);
-    } else if (n <= 8) {
-        ROWS(8);
-    } else {
-        ROWS(16);
+__device__ float element(Matrix m, int row, int col) {
+    if (!m.scales)
+        return decode(m.type, start(m, row, col / m.block), col % m.block);
+    auto v = coefficients(m.type, m, row, col & ~3);
+    return reinterpret_cast<float *>(&v)[col % 4];
+}
+template <int T, int Width, int Batch>
+__device__ void accumulate_quant(Matrix m, size_t row, int col, const Activation *act,
+                                 const int (&offsets)[Batch], float (&sums)[Batch], int count) {
+    size_t ix = quartet(m, row, col);
+    auto vector = reinterpret_cast<const uint4 *>(m.data + ix * (T == 8 ? 4 : 2));
+    uint4 bits = *vector, upper;
+    if constexpr (T == 8 && Width == 32)
+        upper = vector[1];
+    unsigned high = T == 13 ? reinterpret_cast<const unsigned *>(m.high)[ix / 8] : 0;
+    int weights[Width / 4];
+#pragma unroll
+    for (int j = 0; j < Width / 4; ++j) {
+        if constexpr (T == 8)
+            weights[j] = j < 4 ? reinterpret_cast<int *>(&bits)[j] : reinterpret_cast<int *>(&upper)[j - 4];
+        else
+            weights[j] = expand_weights(reinterpret_cast<unsigned *>(&bits)[j / 2] >> (16 * (j % 2)),
+                                        high >> (4 * j), T);
     }
-#undef ROWS
+    auto scale = weight_scale(T, m, row, col);
+#pragma unroll
+    for (int b = 0; b < Batch; ++b)
+        if (b < count) {
+            const auto &x = act[offsets[b] + col / 32];
+            int dot = 0;
+#pragma unroll
+            for (int j = 0; j < Width / 4; ++j)
+                dot = __dp4a(weights[j], x.words[(col % 32) / 4 + j], dot);
+            auto ds = __half22float2(x.ds);
+            sums[b] = fmaf(dot, ds.x * scale.x, sums[b]);
+            if constexpr (T == 12 || T == 13)
+                sums[b] = fmaf(scale.y, ds.y, sums[b]);
+        }
+}
+// Specialize on participating tokens per expert, which can be far fewer
+// than the verification batch when different tokens route to different experts.
+template <class F> __device__ __forceinline__ void expert_batch(int n, F f) {
+    if (n == 1)
+        f.template operator()<1>();
+    else if (n <= 2)
+        f.template operator()<2>();
+    else if (n <= 4)
+        f.template operator()<4>();
+    else if (n <= 8)
+        f.template operator()<8>();
+    else
+        f.template operator()<16>();
 }
 template <int T, int Tiles>
 __global__ void matrix_batch(Matrix m, const Activation *act, float *out, int groups, bool grouped,
@@ -321,8 +279,8 @@ __global__ void matrix_batch(Matrix m, const Activation *act, float *out, int gr
         unsigned a[4];
 #pragma unroll
         for (int j = 0; j < 4; j++)
-            a[j] = signed_weights<T>(m, row + (j % 2) * 8, col + quad * 4 + (j / 2) * 16);
-        auto lo = weight_scale<T>(m, row, col), hi = weight_scale<T>(m, row + 8, col);
+            a[j] = signed_weights(T, m, row + (j % 2) * 8, col + quad * 4 + (j / 2) * 16);
+        auto lo = weight_scale(T, m, row, col), hi = weight_scale(T, m, row + 8, col);
 #pragma unroll
         for (int t = 0; t < Tiles; t++) {
             int sample = t * 8 + g;
@@ -367,235 +325,174 @@ __global__ void matrix_batch(Matrix m, const Activation *act, float *out, int gr
                 }
             }
 }
-template <int T, int Batch, int Group>
-__global__ void integer_projection(Matrix m, const Activation *act, float *out, int groups, const int *ids,
-                                   bool grouped, size_t stride, size_t pitch, int count,
-                                   const ExpertJob *jobs) {
-    int r = blockIdx.x * (blockDim.x / Group) + threadIdx.x / Group, lane = threadIdx.x % Group,
-        job = blockIdx.y;
-    if (r >= m.rows)
-        return;
-    if (ids && count > 1 && jobs[job].count == 0)
-        return;
-    int expert = ids ? ids[(job / groups) * stride + job % groups] : 0;
-    size_t row = size_t(expert) * m.rows + r;
-    int n = ids && count > 1 ? jobs[job].count : count;
-    float sums[Batch] = {};
-    int offsets[Batch];
-#pragma unroll
-    for (int b = 0; b < Batch; b++) {
-        int slot = ids && count > 1 && b < n ? jobs[job].slots[b] : b * groups + job;
-        offsets[b] = (ids ? slot / groups : b) * int(pitch) +
-                     (grouped ? (ids ? slot % groups : job) * (m.cols / 32) : 0);
-    }
-    constexpr int width = T == 8 ? 16 : 32;
-    constexpr int per_tile = 128 / width;
-    for (int col = lane / per_tile * 128 + (lane % per_tile) * width; col < m.cols; col += Group * width) {
-        size_t ix = quartet(m, row, col);
-        uint4 bits = reinterpret_cast<const uint4 *>(m.data)[ix / (width / 4)];
-        uint32_t high = 0;
-        if constexpr (T == 13)
-            high = reinterpret_cast<const uint32_t *>(m.high)[ix / 8];
-        size_t sc = row * (m.cols / 32) + col / 32;
-        auto meta = m.scales + ((T == 8 || T == 2) ? sc * 2 : sc / 8 * (T == 23 ? 10 : 20));
-        float scale = half_value(word(meta, 0)), offset = 0;
-        if constexpr (T == 23)
-            scale *= int8_t(meta[2 + sc % 8]);
-        if constexpr (T == 12 || T == 13) {
-            scale *= meta[4 + sc % 8];
-            offset = -half_value(word(meta, 2)) * meta[12 + sc % 8];
-        }
-        int values[width / 4];
-#pragma unroll
-        for (int u = 0; u < width / 4; u++) {
-            uint32_t v = reinterpret_cast<uint32_t *>(&bits)[T == 8 ? u : u / 2];
-            if constexpr (T != 8) {
-                v >>= 16 * (u % 2);
-                v = expand_weights(v, high >> (u * 4), T);
-            }
-            values[u] = v;
-        }
-#pragma unroll
-        for (int b = 0; b < Batch; b++)
-            if (b < n) {
-                auto &x = act[offsets[b] + col / 32];
-                int dot = 0;
-#pragma unroll
-                for (int u = 0; u < width / 4; u++)
-                    dot = __dp4a(values[u], x.words[(col % 32) / 4 + u], dot);
-                float2 ds = __half22float2(x.ds);
-                sums[b] = fmaf(dot, scale * ds.x, sums[b]);
-                if constexpr (T == 12 || T == 13)
-                    sums[b] = fmaf(offset, ds.y, sums[b]);
-            }
-    }
-#pragma unroll
-    for (int b = 0; b < Batch; b++)
-        if (b < n) {
-            float v = sums[b];
-            for (int bit = min(Group, 32) / 2; bit; bit /= 2)
-                v += __shfl_down_sync(__activemask(), v, bit, min(Group, 32));
-            if constexpr (Group > 32) {
-                __shared__ float partial[Group / 32];
-                if (!(lane % 32))
-                    partial[lane / 32] = v;
-                __syncthreads();
-                if (!lane)
-                    for (int w = 1; w < Group / 32; w++)
-                        v += partial[w];
-                __syncthreads();
-            }
-            if (!lane) {
-                int slot = ids && count > 1 ? jobs[job].slots[b] : b * groups + job;
-                out[(slot / groups) * stride + slot % groups * m.rows + r] = v;
-            }
-        }
-}
-template <int T, int Batch>
-__global__ void packed_mv(Matrix m, const float *input, float *output, const int *ids, bool grouped,
-                          int count, size_t stride) {
-    int lane = threadIdx.x % 32, r = blockIdx.x * 8 + threadIdx.x / 32, g = blockIdx.y;
-    if (r >= m.rows)
-        return;
-    size_t sample = blockIdx.z * stride, row = size_t(ids ? ids[sample + g] : 0) * m.rows + r;
-    input += sample + (grouped ? g * m.cols : 0);
-    output += sample + g * m.rows;
-    float accum[Batch] = {};
-    for (int col = lane * 4; col < m.cols; col += 128) {
-        auto w = coefficients<T>(m, row, col);
-#pragma unroll
-        for (int t = 0; t < Batch; t++)
-            if (t < count) {
-                const float *x = input + t * stride + col;
-                // Activations can begin at a split projection's unaligned tail.
-                accum[t] = fmaf(w.x, x[0], accum[t]);
-                accum[t] = fmaf(w.y, x[1], accum[t]);
-                accum[t] = fmaf(w.z, x[2], accum[t]);
-                accum[t] = fmaf(w.w, x[3], accum[t]);
-            }
-    }
-#pragma unroll
-    for (int t = 0; t < Batch; t++)
-        if (t < count) {
-            float v = accum[t];
-            for (int s = 16; s; s /= 2)
-                v += __shfl_down_sync(0xffffffff, v, s);
-            if (!lane)
-                output[t * stride + r] = v;
-        }
-}
-template <int Type>
-__global__ void expert_inner(Matrix gate, Matrix up, const float *x, const int *ids, float *y, int width,
-                             bool merged, size_t stride) {
-    int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32, g = blockIdx.y;
-    if (row >= width)
-        return;
-    size_t sample = blockIdx.z * stride;
-    int expert = ids ? ids[sample + g] : 0;
-    size_t gr = size_t(expert) * gate.rows + row, ur = size_t(expert) * up.rows + row + (merged ? width : 0);
-    float a = 0, b = 0;
-    for (int j = lane * 4; j < gate.cols; j += 128) {
-        auto ga = coefficients<Type>(gate, gr, j), ub = coefficients<Type>(up, ur, j);
-        auto in = x + sample + j;
-        a = fmaf(ga.x, in[0], a);
-        a = fmaf(ga.y, in[1], a);
-        a = fmaf(ga.z, in[2], a);
-        a = fmaf(ga.w, in[3], a);
-        b = fmaf(ub.x, in[0], b);
-        b = fmaf(ub.y, in[1], b);
-        b = fmaf(ub.z, in[2], b);
-        b = fmaf(ub.w, in[3], b);
-    }
-    for (int n = 16; n; n /= 2) {
-        a += __shfl_down_sync(0xffffffff, a, n);
-        b += __shfl_down_sync(0xffffffff, b, n);
-    }
-    if (!lane)
-        y[sample + g * width + row] = silu(a) * b;
-}
-template <unsigned Type, int Batch>
-__global__ void matvec(Matrix m, const float *x, float *out, const int *ids, bool grouped, int count,
-                       size_t stride) {
-    constexpr int width = Type == 2 || Type == 3 || Type == 6 || Type == 8 ? 32
-                          : Type >= 12 && Type <= 23                       ? 256
-                                                                           : 1;
-    int lane = threadIdx.x % 32, r = blockIdx.x * 8 + threadIdx.x / 32, g = blockIdx.y;
-    if (r >= m.rows)
-        return;
-    size_t sample = blockIdx.z * stride;
-    size_t row = size_t(ids ? ids[sample + g] : 0) * m.rows + r;
-    x += sample + (grouped ? g * m.cols : 0);
-    out += sample + g * m.rows;
-    float sums[Batch] = {};
-    for (int k = 0; k < m.cols; k += max(32, width)) {
-#pragma unroll
-        for (int j = 0; j < max(32, width); j += 32) {
-            int col = k + j + lane;
-            if (width == 1 && col >= m.cols)
-                continue;
-            float w;
-            if constexpr (Type == 0)
-                w = ((const float *)m.data)[row * m.cols + col];
-            else if constexpr (Type == 1)
-                w = half_value(((const uint16_t *)m.data)[row * m.cols + col]);
-            else if constexpr (Type == 30)
-                w = float_bits(unsigned(((const uint16_t *)m.data)[row * m.cols + col]) << 16);
-            else
-                w = decode(Type, start(m, row, col / width), col % width);
-#pragma unroll
-            for (int t = 0; t < Batch; t++)
-                if (t < count)
-                    sums[t] = fmaf(w, x[t * stride + col], sums[t]);
-        }
-    }
-#pragma unroll
-    for (int t = 0; t < Batch; t++)
-        if (t < count) {
-            float sum = sums[t];
-            for (int offset = 16; offset; offset /= 2)
-                sum += __shfl_down_sync(0xffffffff, sum, offset);
-            if (!lane)
-                out[t * stride + r] = sum;
-        }
-}
-__global__ void emb(Matrix m, const int *id, float *o, int n, size_t batch_stride) {
-    size_t sample = blockIdx.z * batch_stride;
-    o += sample;
-    id += blockIdx.z;
-    int i = tid();
-    if (i >= n)
-        return;
-    int j = i % m.cols;
-    if (m.scales) {
-        float4 w;
-        if (m.type == 8)
-            w = coefficients<8>(m, *id, j & ~3);
-        else if (m.type == 12)
-            w = coefficients<12>(m, *id, j & ~3);
-        else if (m.type == 13)
-            w = coefficients<13>(m, *id, j & ~3);
-        else
-            w = coefficients<23>(m, *id, j & ~3);
-        o[i] = reinterpret_cast<float *>(&w)[j % 4];
-        return;
-    }
-    o[i] = decode(m.type, start(m, *id, j / m.block), j % m.block);
-}
-__device__ float reduce(float v) {
-    __shared__ float tmp[128];
-    tmp[threadIdx.x] = v;
-    __syncthreads();
-    for (int s = 64; s; s /= 2) {
-        if (threadIdx.x < s)
-            tmp[threadIdx.x] += tmp[threadIdx.x + s];
+template <int Group = 32> __device__ float row_sum(float x) {
+    constexpr int width = Group < 32 ? Group : 32;
+    for (int bit = width / 2; bit; bit /= 2)
+        x += __shfl_down_sync(__activemask(), x, bit, width);
+    if constexpr (Group > 32) {
+        __shared__ float partial[Group / 32];
+        if (!(threadIdx.x % 32))
+            partial[threadIdx.x / 32] = x;
+        __syncthreads();
+        if (!threadIdx.x)
+            for (int w = 1; w < Group / 32; ++w)
+                x += partial[w];
         __syncthreads();
     }
-    float total = tmp[0];
-    __syncthreads();
-    return total;
+    return x;
 }
+// In a gated projection the two half-blocks multiply the gate and up matrices
+// in parallel, then join their matching rows through shared memory.
+template <int T, int Group, bool Gated = false>
+__global__ void integer_projection(Matrix m, Stream s, const Activation *act, float *out, int groups,
+                                   const int *ids, bool grouped, Matrix up = {}, int width = 0,
+                                   bool merged = false) {
+    constexpr int threads_per_matrix = Gated ? 64 : 128, rows = threads_per_matrix / Group;
+    constexpr int step = T == 8 && !Gated ? 16 : 32;
+    int local = threadIdx.x % threads_per_matrix / Group, r = blockIdx.x * rows + local,
+        lane = threadIdx.x % Group;
+    bool upper = Gated && threadIdx.x >= 64;
+    if (upper)
+        m = up;
+    if (!Gated)
+        width = m.rows;
+    int job = blockIdx.y;
+    auto jobs = static_cast<const ExpertJob *>(s.expert_jobs);
+    auto list = ids && s.count > 1 ? jobs + job : nullptr;
+    int n = list ? list->count : s.count;
+    if (r >= width || !n)
+        return;
+    int expert = ids ? ids[(job / groups) * s.stride + job % groups] : 0;
+    size_t row = size_t(expert) * m.rows + r + (upper && merged ? width : 0);
+    __shared__ float activated[Gated ? 16 * rows : 1];
+    expert_batch(n, [&]<int Batch>() {
+        float sums[Batch] = {};
+        int offsets[Batch];
+        size_t outputs[Batch];
+#pragma unroll
+        for (int b = 0; b < Batch; ++b) {
+            auto slot = coordinates(list && b < n ? list->slots : nullptr, b, job);
+            offsets[b] = slot.x * int(s.quant_pitch) + (grouped ? slot.y * (m.cols / 32) : 0);
+            outputs[b] = slot.x * s.stride + slot.y * width + r;
+        }
+        for (int col = lane * step; col < m.cols; col += Group * step)
+            accumulate_quant<T, step>(m, row, col, act, offsets, sums, n);
+#pragma unroll
+        for (int b = 0; b < Batch; ++b)
+            if (b < n) {
+                sums[b] = row_sum<Group>(sums[b]);
+                if (!lane) {
+                    if constexpr (Gated) {
+                        if (!upper)
+                            activated[local * Batch + b] = silu(sums[b]);
+                    } else
+                        out[outputs[b]] = sums[b];
+                }
+            }
+        if constexpr (Gated) {
+            __syncthreads();
+            if (upper && !lane)
+#pragma unroll
+                for (int b = 0; b < Batch; ++b)
+                    if (b < n)
+                        out[outputs[b]] = activated[local * Batch + b] * sums[b];
+        }
+    });
+}
+// One warp computes a row for every participating activation.
+template <int Type, bool Packed, int Batch>
+__device__ __forceinline__ void float_rows(Matrix m, size_t row, const float *x, int count, size_t stride,
+                                           float (&sums)[Batch]) {
+    constexpr int width = Packed ? 4 : 1;
+    for (int col = (threadIdx.x % 32) * width; col < m.cols; col += 32 * width) {
+        float4 w;
+        if constexpr (Packed)
+            w = coefficients(Type, m, row, col);
+        else if constexpr (Type == 0)
+            w.x = reinterpret_cast<const float *>(m.data)[row * m.cols + col];
+        else if constexpr (Type == 30)
+            w.x = float_bits(unsigned(reinterpret_cast<const uint16_t *>(m.data)[row * m.cols + col]) << 16);
+        else if constexpr (Type == 1)
+            w.x = half_value(reinterpret_cast<const uint16_t *>(m.data)[row * m.cols + col]);
+        else
+            w.x = decode(m.type, start(m, row, col / m.block), col % m.block);
+#pragma unroll
+        for (int t = 0; t < Batch; ++t)
+            if (t < count)
+#pragma unroll
+                for (int j = 0; j < width; ++j)
+                    sums[t] = fmaf(reinterpret_cast<float *>(&w)[j], x[t * stride + col + j], sums[t]);
+    }
+}
+template <int Type, bool Packed, int Batch, bool Gated = false>
+__global__ void float_projection(Matrix m, const float *x, float *out, const int *ids, bool grouped,
+                                 int count, size_t stride, Matrix up = {}, int width = 0,
+                                 bool merged = false) {
+    int r = blockIdx.x * 8 + threadIdx.x / 32, g = blockIdx.y;
+    if (!Gated)
+        width = m.rows;
+    if (r >= width)
+        return;
+    size_t sample = blockIdx.z * stride, expert = ids ? ids[sample + g] : 0;
+    x += sample + (grouped ? g * m.cols : 0);
+    float sums[Batch] = {};
+    float_rows<Type, Packed>(m, expert * m.rows + r, x, count, stride, sums);
+    if constexpr (Gated) {
+        float value[1] = {};
+        float_rows<Type, Packed>(up, expert * up.rows + r + (merged ? width : 0), x, 1, stride, value);
+        float v = silu(row_sum(sums[0])) * row_sum(value[0]);
+        if (threadIdx.x % 32 == 0)
+            out[sample + g * width + r] = v;
+    } else {
+#pragma unroll
+        for (int t = 0; t < Batch; ++t)
+            if (t < count) {
+                float v = row_sum(sums[t]);
+                if (threadIdx.x % 32 == 0)
+                    out[sample + t * stride + g * width + r] = v;
+            }
+    }
+}
+// Preserve the 128-lane tree's floating-point addition order. Only its
+// first two levels cross warp boundaries.
+template <class T, class Op> __device__ T block_reduce(T value, Op op) {
+    __shared__ T tmp[128];
+    int lane = threadIdx.x;
+    tmp[lane] = value;
+    __syncthreads();
+    if (lane < 32) {
+        value = op(op(tmp[lane], tmp[lane + 64]), op(tmp[lane + 32], tmp[lane + 96]));
+        for (int bit = 16; bit; bit /= 2)
+            value = op(value, __shfl_down_sync(~0u, value, bit));
+        if (!lane)
+            tmp[0] = value;
+    }
+    __syncthreads();
+    value = tmp[0];
+    __syncthreads();
+    return value;
+}
+__device__ float reduce(float x) {
+    return block_reduce(x, [](float a, float b) { return a + b; });
+}
+__device__ float block_max(float x) {
+    return block_reduce(x, [](float a, float b) { return fmaxf(a, b); });
+}
+struct BetterId {
+    const float *scores;
+    const int *map = nullptr;
+    __device__ int operator()(int a, int b) const {
+        if (a < 0)
+            return b;
+        if (b < 0)
+            return a;
+        if (scores[a] != scores[b])
+            return scores[b] > scores[a] ? b : a;
+        return (map ? map[b] < map[a] : b < a) ? b : a;
+    }
+};
 __global__ void rms(const float *x, const float *w, float *y, int d, float eps, bool shared,
-                    size_t batch_stride) {
+                    size_t batch_stride, const float *gate) {
     size_t sample = blockIdx.z * batch_stride;
     x += sample;
     y += sample;
@@ -607,66 +504,38 @@ __global__ void rms(const float *x, const float *w, float *y, int d, float eps, 
     for (int i = threadIdx.x; i < d; i += 128)
         ss += x[i] * x[i];
     float scale = rsqrtf(reduce(ss) / d + eps);
-    for (int i = threadIdx.x; i < d; i += 128)
-        y[i] = x[i] * scale * w[i];
+    for (int i = threadIdx.x; i < d; i += 128) {
+        float v = x[i] * scale * w[i];
+        y[i] = gate ? v * sig(gate[sample + g * d + i]) : v;
+    }
 }
-__global__ void low(float *x, int n, int hc, size_t batch_stride) {
-    size_t sample = blockIdx.z * batch_stride;
-    x += sample;
-    int i = tid();
-    if (i < n)
-        x[i] = silu(x[i] / hc);
+// Stable descending order keeps lower vocabulary or expert IDs first on ties.
+__device__ int rank_tile(const float *x, int n) {
+    using Sort = cub::BlockRadixSort<float, 256, 1, int>;
+    __shared__ typename Sort::TempStorage scratch;
+    int i = blockIdx.x * 256 + threadIdx.x;
+    float score[1] = {i < n ? x[i] : -INFINITY};
+    int id[1] = {i < n ? i : -1};
+    Sort(scratch).SortDescending(score, id);
+    return id[0];
 }
-__global__ void collapse(const float *x, const float *z, float *out, int d, int h, size_t batch_stride) {
-    size_t sample = blockIdx.z * batch_stride;
-    x += sample;
-    z += sample;
-    out += sample;
-    int i = tid();
-    if (i >= d)
-        return;
-    float a = 0;
-    for (int s = 0; s < h; s++)
-        a += x[s * d + i] * sig(z[s * d + i]);
-    out[i] = a / h;
-}
-__global__ void scatter(float *x, const float *y, const float *g, int d, int h, size_t batch_stride) {
-    size_t sample = blockIdx.z * batch_stride;
-    x += sample;
-    y += sample;
-    g += sample;
-    int i = tid();
-    if (i < h * d)
-        x[i] += 2 * sig(g[i / d] / h) * y[i % d];
+__global__ void sorted_runs(const float *x, int *order, int n, int k, size_t stride) {
+    int id = rank_tile(x + blockIdx.z * stride, n);
+    // k=256 emits an unpadded permutation. Smaller k emits fixed-size candidate lists.
+    if (threadIdx.x < k && (k < 256 || id >= 0)) {
+        size_t pitch = k == 256 ? n : gridDim.x * k;
+        order[blockIdx.z * pitch + blockIdx.x * k + threadIdx.x] = id;
+    }
 }
 __global__ void top(const float *x, int e, int k, int *ids, float *p, size_t batch_stride) {
     size_t sample = blockIdx.z * batch_stride;
     x += sample;
     ids += sample;
     p += sample;
-    // Stable tie break on expert id. One CTA sorts the 256 router logits.
+    int i = threadIdx.x, id = rank_tile(x, e);
     __shared__ float scores[256];
-    __shared__ int indices[256];
-    int i = threadIdx.x;
-    scores[i] = i < e ? x[i] : -INFINITY;
-    indices[i] = i;
+    scores[i] = id < 0 ? -INFINITY : x[id];
     __syncthreads();
-    for (int n = 2; n <= 256; n *= 2)
-        for (int s = n / 2; s; s /= 2) {
-            int j = i ^ s;
-            if (i < j) {
-                bool after = scores[i] < scores[j] || (scores[i] == scores[j] && indices[i] > indices[j]);
-                if (after == ((i & n) == 0)) {
-                    float f = scores[i];
-                    scores[i] = scores[j];
-                    scores[j] = f;
-                    int a = indices[i];
-                    indices[i] = indices[j];
-                    indices[j] = a;
-                }
-            }
-            __syncthreads();
-        }
     if (i < k) {
         // Cumulative boundaries on a binary32-exact grid conserve router mass,
         // including when independently rounded 1/k values would not sum to one.
@@ -679,39 +548,11 @@ __global__ void top(const float *x, int e, int k, int *ids, float *p, size_t bat
                 through = denom;
             }
         }
-        ids[i] = indices[i];
+        ids[i] = id;
         int lo = __float2int_rn((before / denom) * 0x1p24f);
         int hi = __float2int_rn((through / denom) * 0x1p24f);
         p[i] = (hi - lo) * 0x1p-24f;
     }
-}
-__global__ void glu(const float *g, const float *u, float *out, int d, int n, int stride,
-                    size_t batch_stride) {
-    size_t sample = blockIdx.z * batch_stride;
-    g += sample;
-    u += sample;
-    out += sample;
-    int i = tid();
-    if (i < n) {
-        int j = i / d * stride + i % d;
-        out[i] = silu(g[j]) * u[j];
-    }
-}
-__global__ void weighted(float *y, const float *ex, const float *p, const float *sh, const float *sg, int d,
-                         int k, size_t batch_stride) {
-    size_t sample = blockIdx.z * batch_stride;
-    y += sample;
-    ex += sample;
-    p += sample;
-    sh += sample;
-    sg += sample;
-    int i = tid();
-    if (i >= d)
-        return;
-    float a = sh[i] * sig(*sg);
-    for (int j = 0; j < k; j++)
-        a += ex[j * d + i] * p[j];
-    y[i] = a;
 }
 __global__ void convolution(const float *x, const float *w, float *hist, float *y, int d, int k, int dil,
                             const int *pos, int count, size_t stride, float *trail) {
@@ -786,8 +627,7 @@ __global__ void recurrence(const float *qkv, const float *ba, const float *a, co
                 res += bank[u] * q[j];
             }
         }
-        for (int n = 16; n; n /= 2)
-            res += __shfl_down_sync(0xffffffff, res, n);
+        res = row_sum(res);
         if (!lane && !replay)
             out[h * d + i] = res * qn;
         qkv += stride;
@@ -800,14 +640,6 @@ __global__ void recurrence(const float *qkv, const float *ba, const float *a, co
     for (int u = 0; u < Max / 32; u++)
         if (lane + 32 * u < d)
             state[row + lane + 32 * u] = bank[u];
-}
-__global__ void product(float *x, const float *g, int n, size_t batch_stride) {
-    size_t sample = blockIdx.z * batch_stride;
-    x += sample;
-    g += sample;
-    int i = tid();
-    if (i < n)
-        x[i] *= sig(g[i]);
 }
 __global__ void pg(const float *key, const float *query, const float *v, float *out, int d,
                    size_t batch_stride) {
@@ -825,83 +657,45 @@ __global__ void pg(const float *key, const float *query, const float *v, float *
     for (int j = threadIdx.x; j < d; j += 128)
         out[s * d + j] = a * v[j];
 }
-__global__ void pa(float *x, const float *g, const float *c, int n, size_t batch_stride) {
-    size_t sample = blockIdx.z * batch_stride;
-    x += sample;
-    g += sample;
-    c += sample;
-    int i = tid();
-    if (i < n)
-        x[i] += g[i] + c[i];
-}
-__global__ void pair_emb(const float *e, const float *h, float *y, int d, int n, size_t batch_stride) {
-    size_t sample = blockIdx.z * batch_stride;
-    e += sample;
-    h += sample;
-    y += sample;
-    int i = tid();
-    if (i < n) {
-        int s = i / (2 * d), j = i % (2 * d);
-        y[i] = j < d ? e[j] : h[s * d + j - d];
-    }
-}
-__global__ void axpy(float *x, const float *y, float scale, int n, size_t batch_stride) {
-    size_t sample = blockIdx.z * batch_stride;
-    x += sample;
-    y += sample;
-    int i = tid();
-    if (i < n)
-        x[i] += scale * y[i];
-}
 } // namespace
 Matrix upload(const Tensor &t, std::vector<std::unique_ptr<Device>> &allocations) {
     require(!t.dims.empty() && t.dims.size() <= 3, "invalid matrix rank");
     auto f = format(t.type);
     int r = t.dims.size() > 1 ? t.dims[1] : 1, e = t.dims.size() > 2 ? t.dims[2] : 1;
-    int tile = r % 8 == 0 && t.dims.size() > 1 && f.block > 1 ? 8 : 1;
-    if ((tile == 8 || (r >= 8 && e == 1)) && t.dims[0] % 128 == 0 &&
-        (t.type == 8 || t.type == 12 || t.type == 13 || t.type == 23)) {
-        auto alloc = [&](size_t n) { return allocations.emplace_back(std::make_unique<Device>(n))->p; };
-        size_t elements = t.dims[0] * ((t.rows() + 7) / 8 * 8), rb = row_bytes(t.type, t.dims[0]);
-        Matrix m{(uint8_t *)alloc(t.type == 8 ? elements : elements / 2),
-                 int(t.dims[0]),
-                 r,
-                 e,
-                 int(t.type),
-                 int(f.bytes),
-                 int(f.block),
-                 8,
-                 (uint8_t *)alloc(elements / f.block *
-                                  (t.type == 8    ? 2
-                                   : t.type == 23 ? 10
-                                                  : 20)),
-                 t.type == 13 ? (uint8_t *)alloc(elements / 8) : nullptr};
-        size_t batch = std::min<size_t>(t.rows(), std::max(size_t(1), (8ul << 20) / (rb * 8)) * 8);
-        Device temp(batch * rb);
-        for (size_t row = 0; row < t.rows(); row += batch) {
-            size_t n = std::min(batch, t.rows() - row);
-            check(cudaMemcpy(temp.p, t.data.data() + row * rb, n * rb, cudaMemcpyHostToDevice));
-            repack_quads<<<512, 256>>>(m, (const uint8_t *)temp.p, row, n);
-        }
-        check(cudaDeviceSynchronize());
+    bool tiled = r % 8 == 0 && t.dims.size() > 1 && f.block > 1;
+    bool packed = (tiled || (r >= 8 && e == 1)) && t.dims[0] % 128 == 0 &&
+                  (t.type == 8 || t.type == 12 || t.type == 13 || t.type == 23);
+    auto alloc = [&](size_t n) {
+        return static_cast<uint8_t *>(allocations.emplace_back(std::make_unique<Device>(n))->p);
+    };
+    Matrix m{nullptr, int(t.dims[0]), r, e, int(t.type), int(f.bytes), int(f.block), packed || tiled ? 8 : 1};
+    size_t rows = t.rows(), rb = row_bytes(t.type, m.cols);
+    size_t elements = size_t(m.cols) * ((rows + 7) / 8 * 8);
+    auto dst = alloc(packed ? elements / (m.type == 8 ? 1 : 2) : t.data.size());
+    m.data = dst;
+    if (m.tile == 1) {
+        check(cudaMemcpy(dst, t.data.data(), t.data.size(), cudaMemcpyHostToDevice));
         return m;
     }
-    auto &dst = allocations.emplace_back(std::make_unique<Device>(t.data.size()));
-    if (tile == 1)
-        check(cudaMemcpy(dst->p, t.data.data(), t.data.size(), cudaMemcpyHostToDevice));
-    else {
-        // One tile-aligned staging segment bounds the transient device allocation.
-        size_t rb = row_bytes(t.type, t.dims[0]), stride = rb * tile;
-        size_t batch = std::min(t.data.size(), std::max(size_t(1), (8ul << 20) / stride) * stride);
-        Device tmp(batch);
-        for (size_t at = 0; at < t.data.size(); at += batch) {
-            size_t n = std::min(batch, t.data.size() - at);
-            check(cudaMemcpy(tmp.p, t.data.data() + at, n, cudaMemcpyHostToDevice));
-            tile_bytes<<<512, 256>>>((uint8_t *)tmp.p, (uint8_t *)dst->p + at, rb, tile, f.bytes, n);
-        }
-        check(cudaDeviceSynchronize());
+    if (packed) {
+        m.scales = alloc(elements / f.block * meta_bytes(m.type));
+        if (m.type == 13)
+            m.high = alloc(elements / 8);
     }
-    return {(uint8_t *)dst->p, int(t.dims[0]), r, e, int(t.type), int(f.bytes), int(f.block), tile};
+    // Every staging segment starts on an eight-row tile boundary.
+    size_t batch = std::min(rows, std::max(size_t(1), (8ul << 20) / (rb * 8)) * 8);
+    Device staging(batch * rb);
+    auto src = static_cast<const uint8_t *>(staging.p);
+    for (size_t row = 0; row < rows; row += batch) {
+        size_t n = std::min(batch, rows - row);
+        check(cudaMemcpy(staging.p, t.data.data() + row * rb, n * rb, cudaMemcpyHostToDevice));
+        if (packed)
+            repack_quads<<<512, 256>>>(m, src, row, n);
+        else
+            tile_bytes<<<512, 256>>>(src, dst + row * rb, rb, m.tile, f.bytes, n * rb);
+    }
+    check(cudaDeviceSynchronize());
+    return m;
 }
 void project(Stream s, Matrix m, const float *x, float *y, int g, const int *ids, bool grouped, bool reuse) {
     dim3 blocks((m.rows + 7) / 8, g, ids || s.count > 16 ? s.count : 1);
@@ -926,91 +720,39 @@ void project(Stream s, Matrix m, const float *x, float *y, int g, const int *ids
                         <<<work, 128, 0, s.handle>>>(m, q, y, g, grouped, s.stride, s.quant_pitch, s.count);
                 return;
             }
-            auto launch = [&]<int B, int Group>() {
+            auto launch = [&]<int Group>() {
                 constexpr int threads = Group > 32 ? Group : 128;
                 int rows = threads / Group;
                 dim3 work((m.rows + rows - 1) / rows, ids ? g * s.count : g);
-                integer_projection<T, B, Group><<<work, threads, 0, s.handle>>>(
-                    m, q, y, g, ids, grouped, s.stride, s.quant_pitch, s.count, jobs);
+                integer_projection<T, Group><<<work, threads, 0, s.handle>>>(m, s, q, y, g, ids, grouped);
             };
-            auto batch = [&]<int B>() {
-                if (m.cols >= 2048 && m.rows * g <= 2048 && !ids)
-                    launch.template operator()<B, 128>();
-                else if (m.cols <= 512)
-                    launch.template operator()<B, 8>();
-                else
-                    launch.template operator()<B, 32>();
-            };
-            if (s.count == 1)
-                batch.template operator()<1>();
-            else if (s.count <= 8)
-                batch.template operator()<8>();
+            if (m.cols >= 2048 && m.rows * g <= 2048 && !ids)
+                launch.template operator()<128>();
+            else if (m.cols <= 512)
+                launch.template operator()<8>();
             else
-                batch.template operator()<16>();
+                launch.template operator()<32>();
         };
-        switch (m.type) {
-        case 2:
-            dispatch.template operator()<2>();
-            break;
-        case 8:
-            dispatch.template operator()<8>();
-            break;
-        case 12:
-            dispatch.template operator()<12>();
-            break;
-        case 13:
-            dispatch.template operator()<13>();
-            break;
-        case 23:
-            dispatch.template operator()<23>();
-            break;
-        }
+        packed_format(m.type, dispatch);
         return;
     }
-    if (m.scales) {
-#define PACKED_CASE(T)                                                                                       \
-    case T:                                                                                                  \
-        if (s.count == 1 || ids || s.count > 16)                                                             \
-            packed_mv<T, 1><<<blocks, 256, 0, s.handle>>>(m, x, y, ids, grouped, 1, s.stride);               \
-        else                                                                                                 \
-            packed_mv<T, 16><<<blocks, 256, 0, s.handle>>>(m, x, y, ids, grouped, s.count, s.stride);        \
-        break
-        switch (m.type) {
-            PACKED_CASE(2);
-            PACKED_CASE(8);
-            PACKED_CASE(12);
-            PACKED_CASE(13);
-            PACKED_CASE(23);
-        }
-#undef PACKED_CASE
-        return;
-    }
-#define PROJECT_CASE(T)                                                                                      \
-    case T:                                                                                                  \
-        if (s.count == 1 || ids || s.count > 16)                                                             \
-            matvec<T, 1><<<blocks, 256, 0, s.handle>>>(m, x, y, ids, grouped, 1, s.stride);                  \
-        else                                                                                                 \
-            matvec<T, 16><<<blocks, 256, 0, s.handle>>>(m, x, y, ids, grouped, s.count, s.stride);           \
-        break
-    switch (m.type) {
-        PROJECT_CASE(0);
-        PROJECT_CASE(1);
-        PROJECT_CASE(2);
-        PROJECT_CASE(3);
-        PROJECT_CASE(6);
-        PROJECT_CASE(8);
-        PROJECT_CASE(12);
-        PROJECT_CASE(13);
-        PROJECT_CASE(14);
-        PROJECT_CASE(16);
-        PROJECT_CASE(17);
-        PROJECT_CASE(21);
-        PROJECT_CASE(23);
-        PROJECT_CASE(24);
-        PROJECT_CASE(26);
-        PROJECT_CASE(30);
-    }
-#undef PROJECT_CASE
+    auto launch = [&]<int T, bool Packed = false>() {
+        if (s.count == 1 || ids || s.count > 16)
+            float_projection<T, Packed, 1><<<blocks, 256, 0, s.handle>>>(m, x, y, ids, grouped, 1, s.stride);
+        else
+            float_projection<T, Packed, 16>
+                <<<blocks, 256, 0, s.handle>>>(m, x, y, ids, grouped, s.count, s.stride);
+    };
+    if (m.scales)
+        packed_format(m.type, [&]<int T> { launch.template operator()<T, true>(); });
+    else if (m.type == 0)
+        launch.template operator()<0>();
+    else if (m.type == 1)
+        launch.template operator()<1>();
+    else if (m.type == 30)
+        launch.template operator()<30>();
+    else
+        launch.template operator()<-1>();
 }
 // Resolve ties by vocabulary ID, including shortlist permutations.
 template <bool Final>
@@ -1018,31 +760,13 @@ __global__ void maximum_id(const float *x, int n, size_t stride, int *tiles, int
     int t = blockIdx.z;
     x += t * stride;
     int nt = (n + 1023) / 1024;
+    BetterId better{x, map};
     int id = -1;
-    float peak = -INFINITY;
     for (int i = (Final ? 0 : blockIdx.x * 1024) + threadIdx.x;
-         i < (Final ? nt : min(n, int((blockIdx.x + 1) * 1024))); i += blockDim.x) {
-        int j = Final ? tiles[t * nt + i] : i;
-        if (j < 0)
-            continue;
-        if (id < 0 || x[j] > peak || (x[j] == peak && (map ? map[j] < map[id] : j < id))) {
-            peak = x[j];
-            id = j;
-        }
-    }
-    __shared__ int candidates[128];
-    candidates[threadIdx.x] = id;
-    __syncthreads();
-    for (int span = 64; span; span /= 2) {
-        if (threadIdx.x < span) {
-            int b = candidates[threadIdx.x + span], a = candidates[threadIdx.x];
-            if (b >= 0 && (a < 0 || x[b] > x[a] || (x[b] == x[a] && (map ? map[b] < map[a] : b < a))))
-                candidates[threadIdx.x] = b;
-        }
-        __syncthreads();
-    }
+         i < (Final ? nt : min(n, int((blockIdx.x + 1) * 1024))); i += blockDim.x)
+        id = better(id, Final ? tiles[t * nt + i] : i);
+    int best = block_reduce(id, better);
     if (!threadIdx.x) {
-        int best = candidates[0];
         if constexpr (Final)
             result[t] = map ? map[best] : best;
         else
@@ -1068,19 +792,30 @@ void argmax(Stream s, const float *logits, int n, int *scratch, int *out, const 
     maximum_id<true><<<dim3(1, 1, s.count), 128, 0, s.handle>>>(logits, n, s.stride, scratch, out, map);
 }
 void embedding(Stream s, Matrix m, const int *id, float *y, int h) {
-    emb<<<dim3(grid(m.cols * h), 1, s.count), threads, 0, s.handle>>>(m, id, y, m.cols * h, s.stride);
+    for_elements(s, m.cols * h,
+                 [=] __device__(int i, size_t row) { y[row + i] = element(m, id[blockIdx.z], i % m.cols); });
 }
-void norm(Stream s, const float *x, const float *w, float *y, int d, int h, float e, bool shared) {
-    rms<<<dim3(h, 1, s.count), 128, 0, s.handle>>>(x, w, y, d, e, shared, s.stride);
+void norm(Stream s, const float *x, const float *w, float *y, int d, int h, float e, bool shared,
+          const float *gate) {
+    rms<<<dim3(h, 1, s.count), 128, 0, s.handle>>>(x, w, y, d, e, shared, s.stride, gate);
 }
 void hc_low(Stream s, float *x, int n, int h) {
-    low<<<dim3(grid(n), 1, s.count), threads, 0, s.handle>>>(x, n, h, s.stride);
+    for_elements(s, n, [=] __device__(int i, size_t row) { x[row + i] = silu(x[row + i] / h); });
 }
 void mix(Stream s, const float *x, const float *z, float *y, int d, int h) {
-    collapse<<<dim3(grid(d), 1, s.count), threads, 0, s.handle>>>(x, z, y, d, h, s.stride);
+    for_elements(s, d, [=] __device__(int i, size_t row) {
+        float v = 0;
+        for (int j = 0; j < h; ++j) {
+            auto at = row + j * d + i;
+            v += x[at] * sig(z[at]);
+        }
+        y[row + i] = v / h;
+    });
 }
 void combine(Stream s, float *x, const float *y, const float *g, int d, int h) {
-    scatter<<<dim3(grid(d * h), 1, s.count), threads, 0, s.handle>>>(x, y, g, d, h, s.stride);
+    for_elements(s, d * h, [=] __device__(int i, size_t row) {
+        x[row + i] += 2 * sig(g[row + i / d] / h) * y[row + i % d];
+    });
 }
 void route(Stream s, const float *x, int e, int k, int *ids, float *p) {
     top<<<dim3(1, 1, s.count), 256, 0, s.handle>>>(x, e, k, ids, p, s.stride);
@@ -1097,49 +832,35 @@ bool grouped_swiglu(Stream s, Matrix gate, Matrix up, const float *x, const int 
         auto launch = [&]<int T>() {
             constexpr int group = 16;
             dim3 work(width / (64 / group), ids ? groups * s.count : groups);
-            gate_pair<T, group><<<work, 128, 0, s.handle>>>(gate, up, act, ids, y, width, groups, merged,
-                                                            s.count, s.stride, s.quant_pitch, jobs);
+            integer_projection<T, group, true>
+                <<<work, 128, 0, s.handle>>>(gate, s, act, y, groups, ids, false, up, width, merged);
         };
-        switch (gate.type) {
-        case 8:
-            launch.template operator()<8>();
-            break;
-        case 12:
-            launch.template operator()<12>();
-            break;
-        case 13:
-            launch.template operator()<13>();
-            break;
-        case 23:
-            launch.template operator()<23>();
-            break;
-        }
+        packed_format(gate.type, launch);
         return true;
     }
     if (s.quant || !gate.scales || !up.scales || gate.type != up.type)
         return false;
     dim3 blocks((width + 7) / 8, groups, s.count);
-#define INNER(T)                                                                                             \
-    case T:                                                                                                  \
-        expert_inner<T><<<blocks, 256, 0, s.handle>>>(gate, up, x, ids, y, width, merged, s.stride);         \
-        break
-    switch (gate.type) {
-        INNER(8);
-        INNER(12);
-        INNER(13);
-        INNER(23);
-    default:
-        return false;
-    }
-#undef INNER
+    packed_format(gate.type, [&]<int T> {
+        float_projection<T, true, 1, true>
+            <<<blocks, 256, 0, s.handle>>>(gate, x, y, ids, false, 1, s.stride, up, width, merged);
+    });
     return true;
 }
 void swiglu(Stream s, const float *g, const float *u, float *y, int d, int k, int stride) {
-    glu<<<dim3(grid(d * k), 1, s.count), threads, 0, s.handle>>>(g, u, y, d, d * k, stride, s.stride);
+    for_elements(s, d * k, [=] __device__(int i, size_t row) {
+        auto at = row + i / d * stride + i % d;
+        y[row + i] = silu(g[at]) * u[at];
+    });
 }
 void experts_sum(Stream s, float *y, const float *x, const float *p, const float *sh, const float *sg, int d,
                  int k) {
-    weighted<<<dim3(grid(d), 1, s.count), threads, 0, s.handle>>>(y, x, p, sh, sg, d, k, s.stride);
+    for_elements(s, d, [=] __device__(int i, size_t row) {
+        float v = sh[row + i] * sig(sg[row]);
+        for (int j = 0; j < k; ++j)
+            v += x[row + j * d + i] * p[row + j];
+        y[row + i] = v;
+    });
 }
 void conv(Stream s, const float *x, const float *w, float *h, float *y, int d, int k, int dil, const int *pos,
           float *trail) {
@@ -1171,23 +892,21 @@ void delta(Stream s, const float *q, const float *b, const float *a, const float
     else
         launch.template operator()<512>();
 }
-void sigmoid_product(Stream s, float *x, const float *z, int n) {
-    product<<<dim3(grid(n), 1, s.count), threads, 0, s.handle>>>(x, z, n, s.stride);
-}
 void ple_gate(Stream s, const float *k, const float *q, const float *v, float *o, int d, int h) {
     pg<<<dim3(h, 1, s.count), 128, 0, s.handle>>>(k, q, v, o, d, s.stride);
 }
 void ple_add(Stream s, float *x, const float *g, const float *c, int n) {
-    pa<<<dim3(grid(n), 1, s.count), threads, 0, s.handle>>>(x, g, c, n, s.stride);
+    for_elements(s, n, [=] __device__(int i, size_t row) { x[row + i] += g[row + i] + c[row + i]; });
 }
 void copy_embedding_pair(Stream s, const float *e, const float *h, float *y, int d, int n) {
-    pair_emb<<<dim3(grid(d * 2 * n), 1, s.count), threads, 0, s.handle>>>(e, h, y, d, d * 2 * n, s.stride);
+    for_elements(s, d * 2 * n, [=] __device__(int i, size_t row) {
+        int stream = i / (2 * d), j = i % (2 * d);
+        y[row + i] = j < d ? e[row + j] : h[row + stream * d + j - d];
+    });
 }
 void add_scaled(Stream s, float *x, const float *y, float a, int n) {
-    axpy<<<dim3(grid(n), 1, s.count), threads, 0, s.handle>>>(x, y, a, n, s.stride);
+    for_elements(s, n, [=] __device__(int i, size_t row) { x[row + i] += a * y[row + i]; });
 }
-} // namespace q4
-namespace q4 {
 namespace {
 // Text positions are identical on all IMRoPE axes, so the interleaved axis
 // assignment uses the same angle for each pair as split-half rotary.
@@ -1254,23 +973,12 @@ __global__ void prep(Attention a, const int *pos, AttInputs in, AttState st, siz
     __syncthreads();
     if (blockIdx.x >= a.heads && blockIdx.x < a.heads + a.kv) {
         auto off = kv_offset(t, h, a.kv, 1 + (d + 3) / 4);
-        __shared__ float kmax[128], vmax[128];
         float ka = 0, va = 0;
         for (int i = threadIdx.x; i < d; i += 128) {
             ka = fmaxf(ka, fabsf(x[i]));
             va = fmaxf(va, fabsf(in.v[h * d + i]));
         }
-        kmax[threadIdx.x] = ka;
-        vmax[threadIdx.x] = va;
-        __syncthreads();
-        for (int b = 64; b; b /= 2) {
-            if (threadIdx.x < b) {
-                kmax[threadIdx.x] = fmaxf(kmax[threadIdx.x], kmax[threadIdx.x + b]);
-                vmax[threadIdx.x] = fmaxf(vmax[threadIdx.x], vmax[threadIdx.x + b]);
-            }
-            __syncthreads();
-        }
-        float ks = kmax[0] / 127.f, vs = vmax[0] / 127.f;
+        float ks = block_max(ka) / 127.f, vs = block_max(va) / 127.f;
         if (!threadIdx.x) {
             st.keys[off] = ks;
             st.values[off] = vs;
@@ -1371,8 +1079,7 @@ __global__ void attention_tiles(Attention a, const int *pos, const float *q, Att
         float score = 0;
         for (int j = lane; j < a.dim; j += 32)
             score += q[j] * key[j];
-        for (int z = 16; z; z /= 2)
-            score += __shfl_down_sync(0xffffffff, score, z);
+        score = row_sum(score);
         if (!lane)
             weights[i] = score * st.keys[off] * rsqrtf(float(a.dim));
     }
@@ -1384,8 +1091,7 @@ __global__ void attention_tiles(Attention a, const int *pos, const float *q, Att
         float w = expf(v - peak);
         if (lane < n)
             weights[lane] = w * st.values[offsets[lane]];
-        for (int z = 16; z; z /= 2)
-            w += __shfl_down_sync(0xffffffff, w, z);
+        w = row_sum(w);
         if (!lane) {
             partial[a.dim] = peak;
             partial[a.dim + 1] = w;
@@ -1477,20 +1183,7 @@ void gather_ple(Stream s, Matrix m, const uint8_t *host, const uint64_t *ids, fl
     hot_rows<<<dim3(heads, 1, s.count), 128, 0, s.handle>>>(m, host, ids, cache, tags, out, heads, slots,
                                                             s.count, s.stride);
 }
-} // namespace q4
-
-namespace q4 {
 namespace {
-__global__ void feature_mean(const float *wide, float *y, int d, int streams, size_t stride) {
-    int j = tid();
-    if (j >= d)
-        return;
-    wide += blockIdx.z * stride;
-    float v = 0;
-    for (int h = 0; h < streams; h++)
-        v += wide[h * d + j];
-    y[blockIdx.z * stride + j] = v / streams;
-}
 __global__ void draft_conv(const float *x, const float *coeff, const float *base, float *out, int d,
                            int group, int taps, int side, size_t stride) {
     int j = tid(), t = blockIdx.z;
@@ -1505,10 +1198,6 @@ __global__ void draft_conv(const float *x, const float *coeff, const float *base
 }
 __global__ void rotary_batch(float *x, int width, int rot, const int *pos, float base, size_t stride) {
     rotate(x + blockIdx.z * stride + blockIdx.x * width, rot, pos[blockIdx.z], base);
-}
-__global__ void cache_kv(const float *x, float *rows, const int *pos, int n, size_t stride) {
-    if (tid() < n)
-        rows[size_t(pos[blockIdx.z]) * n + tid()] = x[blockIdx.z * stride + tid()];
 }
 __global__ void draft_scores(const float *q, const float *prefix, const float *noise, float *scores,
                              int heads, int kv, int d, const int *pos, int count, int window, size_t stride,
@@ -1532,19 +1221,10 @@ __global__ void draft_values(const float *scores, const float *prefix, const flo
     int t = blockIdx.z, h = blockIdx.x, anchor = pos[0], begin = window ? max(0, pos[t] - window + 1) : 0;
     int n = anchor + count - begin;
     scores += t * stride + size_t(h) * span;
-    extern __shared__ float tmp[];
     float peak = -INFINITY;
     for (int i = threadIdx.x; i < n; i += 128)
         peak = fmaxf(scores[i], peak);
-    tmp[threadIdx.x] = peak;
-    __syncthreads();
-    for (int a = 64; a; a /= 2) {
-        if (threadIdx.x < a)
-            tmp[threadIdx.x] = fmaxf(tmp[threadIdx.x], tmp[threadIdx.x + a]);
-        __syncthreads();
-    }
-    peak = tmp[0];
-    __syncthreads();
+    peak = block_max(peak);
     float den = 0;
     for (int i = threadIdx.x; i < n; i += 128)
         den += expf(scores[i] - peak);
@@ -1559,64 +1239,28 @@ __global__ void draft_values(const float *scores, const float *prefix, const flo
         out[t * stride + h * d + j] = v / den;
     }
 }
-__device__ float element(Matrix m, int row, int col) {
-    if (m.scales) {
-        float4 v;
-        switch (m.type) {
-        case 8:
-            v = coefficients<8>(m, row, col & ~3);
-            break;
-        case 12:
-            v = coefficients<12>(m, row, col & ~3);
-            break;
-        case 13:
-            v = coefficients<13>(m, row, col & ~3);
-            break;
-        default:
-            v = coefficients<23>(m, row, col & ~3);
-            break;
-        }
-        return reinterpret_cast<float *>(&v)[col % 4];
-    }
-    return decode(m.type, start(m, row, col / m.block), col % m.block);
-}
+
 // Each warp selects from a disjoint run. Merging the run winners gives
 // the exact top-k of the entire row, including ties at the cutoff.
-template <bool Merge>
-__global__ void best_k(const float *x, int n, int k, size_t stride, int *runs, int *out) {
+__global__ void merge_candidates(const float *x, int n, int k, size_t stride, int *runs, int *out) {
     int t = blockIdx.z, nt = (n + 255) / 256;
     x += t * stride;
-    int length = Merge ? nt * k : min(256, n - int(blockIdx.x) * 256);
+    int length = nt * k;
     float ceiling = INFINITY;
     int previous = -1;
-    __shared__ int best[128];
+    BetterId better{x};
     for (int a = 0; a < k; a++) {
         int id = -1;
         for (int i = threadIdx.x; i < length; i += 128) {
-            int j = Merge ? runs[t * nt * k + i] : blockIdx.x * 256 + i;
+            int j = runs[t * nt * k + i];
             if (j < 0 || x[j] > ceiling || (x[j] == ceiling && j <= previous))
                 continue;
-            if (id < 0 || x[j] > x[id] || (x[j] == x[id] && j < id))
-                id = j;
+            id = better(id, j);
         }
-        best[threadIdx.x] = id;
-        __syncthreads();
-        for (int b = 64; b; b /= 2) {
-            if (threadIdx.x < b) {
-                int j = best[threadIdx.x + b], i = best[threadIdx.x];
-                if (j >= 0 && (i < 0 || x[j] > x[i] || (x[i] == x[j] && j < i)))
-                    best[threadIdx.x] = j;
-            }
-            __syncthreads();
-        }
-        previous = best[0];
+        previous = block_reduce(id, better);
         ceiling = previous < 0 ? -INFINITY : x[previous];
-        if (!threadIdx.x) {
-            if constexpr (Merge)
-                out[t * k + a] = previous;
-            else
-                runs[(t * nt + blockIdx.x) * k + a] = previous;
-        }
+        if (!threadIdx.x)
+            out[t * k + a] = previous;
         __syncthreads();
     }
 }
@@ -1634,8 +1278,7 @@ __global__ void selector_walk(const float *logits, const int *candidates, const 
         float v = 0;
         for (int i = lane; i < pred.cols; i += 32)
             v += gate[t * stride + i] * element(pred, prev, i) * element(succ, token, i);
-        for (int b = 16; b; b /= 2)
-            v += __shfl_down_sync(~0u, v, b);
+        v = row_sum(v);
         if (!lane)
             scores[c] = v + logits[t * stride + idx];
         __syncthreads();
@@ -1652,7 +1295,12 @@ __global__ void selector_walk(const float *logits, const int *candidates, const 
 }
 } // namespace
 void mean_features(Stream s, const float *wide, float *y, int d, int h) {
-    feature_mean<<<dim3(grid(d), 1, s.count), 128, 0, s.handle>>>(wide, y, d, h, s.stride);
+    for_elements(s, d, [=] __device__(int i, size_t row) {
+        float v = 0;
+        for (int stream = 0; stream < h; ++stream)
+            v += wide[row + stream * d + i];
+        y[row + i] = v / h;
+    });
 }
 void diffusion_conv(Stream s, const float *x, const float *coef, const float *base, float *y, int d,
                     int group, int taps, int side) {
@@ -1663,27 +1311,26 @@ void flash_rope(Stream s, float *x, int heads, int width, int rot, const int *po
     rotary_batch<<<dim3(heads, 1, s.count), 128, 0, s.handle>>>(x, width, rot, pos, base, s.stride);
 }
 void inject_kv(Stream s, const float *x, float *cache, const int *pos, int n) {
-    cache_kv<<<dim3(grid(n), 1, s.count), 128, 0, s.handle>>>(x, cache, pos, n, s.stride);
+    for_elements(s, n,
+                 [=] __device__(int i, size_t row) { cache[size_t(pos[blockIdx.z]) * n + i] = x[row + i]; });
 }
 void diffusion_attention(Stream s, const float *q, const float *k, const float *v, const float *ck,
                          const float *cv, float *scores, float *out, int heads, int kv, int d, const int *pos,
                          int window, int span) {
     draft_scores<<<dim3(grid(span), heads, s.count), 128, 0, s.handle>>>(q, ck, k, scores, heads, kv, d, pos,
                                                                          s.count, window, s.stride, span);
-    draft_values<<<dim3(heads, 1, s.count), 128, 128 * sizeof(float), s.handle>>>(
-        scores, cv, v, out, heads, kv, d, pos, s.count, window, s.stride, span);
+    draft_values<<<dim3(heads, 1, s.count), 128, 0, s.handle>>>(scores, cv, v, out, heads, kv, d, pos,
+                                                                s.count, window, s.stride, span);
 }
 void top_candidates(Stream s, const float *x, int n, int k, int *runs, int *out) {
-    best_k<false><<<dim3((n + 255) / 256, 1, s.count), 128, 0, s.handle>>>(x, n, k, s.stride, runs, out);
-    best_k<true><<<dim3(1, 1, s.count), 128, 0, s.handle>>>(x, n, k, s.stride, runs, out);
+    sorted_runs<<<dim3((n + 255) / 256, 1, s.count), 256, 0, s.handle>>>(x, runs, n, k, s.stride);
+    merge_candidates<<<dim3(1, 1, s.count), 128, 0, s.handle>>>(x, n, k, s.stride, runs, out);
 }
 void select_chain(Stream s, const float *x, const int *cand, const int *map, const float *gate, Matrix pred,
                   Matrix succ, int k, const int *anchor, int *out) {
     selector_walk<<<1, k * 32, 0, s.handle>>>(x, cand, map, gate, pred, succ, k, s.count, s.stride, anchor,
                                               out);
 }
-} // namespace q4
-namespace q4 {
 __global__ void pick_distribution(const float *logits, const int *top, int k, const double *params, int *ids,
                                   size_t stride) {
     if (threadIdx.x)
@@ -1719,8 +1366,6 @@ void sample_k(Stream s, const float *logits, const int *top, int k, const double
 void verify_ids(Stream s, const int *input, int *next) {
     verified_prefix<<<1, 1, 0, s.handle>>>(input, next, s.count);
 }
-} // namespace q4
-namespace q4 {
 __global__ void kept_logits(const int *decision, const float *scores, float *saved, int n, size_t stride) {
     if (tid() < n)
         saved[tid()] = scores[((*decision >> 24) - 1) * stride + tid()];
@@ -1728,10 +1373,6 @@ __global__ void kept_logits(const int *decision, const float *scores, float *sav
 void retain_logits(Stream s, const int *decision, const float *x, float *dst, int n) {
     kept_logits<<<grid(n), 128, 0, s.handle>>>(decision, x, dst, n, s.stride);
 }
-} // namespace q4
-
-#include "lilicorr.h"
-namespace q4 {
 namespace {
 __global__ void node_inputs(Stream source, Stream nodes, Lattice l, const float *logits, int vocab,
                             const int *cand, const int *map, Matrix emb, const float *hidden, const int *pos,
@@ -1765,14 +1406,6 @@ __global__ void node_pos(size_t stride, Lattice l, Matrix slots, Matrix ranks, c
     if (i < l.width) {
         auto off = t * stride + i;
         x[off] += token[off] + pass[off] + element(slots, t / l.top, i) + element(ranks, t % l.top, i);
-    }
-}
-__global__ void bias_silu(float *x, const float *b, int n, bool act, size_t stride) {
-    if (tid() < n) {
-        auto &v = x[blockIdx.z * stride + tid()];
-        v += b[tid()];
-        if (act)
-            v = silu(v);
     }
 }
 __global__ void node_attn(size_t stride, Lattice l, const float *qkv, const float *bias, float *out, int n) {
@@ -1832,11 +1465,9 @@ __global__ void node_walk(size_t stride, Lattice l, const float *from, const flo
             aa += a[j] * a[j];
             bb += b[j] * b[j];
         }
-        for (int bit = 16; bit; bit /= 2) {
-            dot += __shfl_down_sync(~0u, dot, bit);
-            aa += __shfl_down_sync(~0u, aa, bit);
-            bb += __shfl_down_sync(~0u, bb, bit);
-        }
+        dot = row_sum(dot);
+        aa = row_sum(aa);
+        bb = row_sum(bb);
         if (!lane)
             scores[r] = l.scale * dot / (fmaxf(sqrtf(aa), l.epsilon) * fmaxf(sqrtf(bb), l.epsilon));
         __syncthreads();
@@ -1863,7 +1494,10 @@ void lattice_positions(Stream s, Lattice l, Matrix slots, Matrix ranks, const fl
     node_pos<<<dim3(grid(l.width), 1, s.count), 128, 0, s.handle>>>(s.stride, l, slots, ranks, a, b, x);
 }
 void bias_activation(Stream s, float *x, const float *b, int n, bool act) {
-    bias_silu<<<dim3(grid(n), 1, s.count), 128, 0, s.handle>>>(x, b, n, act, s.stride);
+    for_elements(s, n, [=] __device__(int i, size_t row) {
+        float v = x[row + i] + b[i];
+        x[row + i] = act ? silu(v) : v;
+    });
 }
 void lattice_attention(Stream s, Lattice l, const float *qkv, const float *bias, float *out) {
     node_attn<<<dim3(l.heads, 1, s.count), 128, 4 * s.count, s.handle>>>(s.stride, l, qkv, bias, out,
@@ -1876,8 +1510,6 @@ void lattice_walk(Stream s, Lattice l, const float *from, const float *to, const
                   const int *cand, const int *map, int *out) {
     node_walk<<<1, 32 * l.top, 0, s.handle>>>(s.stride, l, from, to, anchor, cand, map, out, s.count / l.top);
 }
-} // namespace q4
-namespace q4 {
 __global__ void next_chain_id(const int *forced, int *ids, int *winners, int i, int count) {
     int t = forced[i] >= 0 ? forced[i] : winners[i];
     winners[i] = t;
@@ -1887,28 +1519,9 @@ __global__ void next_chain_id(const int *forced, int *ids, int *winners, int i, 
 void advance_chain(Stream s, const int *forced, int *ids, int *winners, int i, int count) {
     next_chain_id<<<1, 1, 0, s.handle>>>(forced, ids, winners, i, count);
 }
-} // namespace q4
-namespace q4 {
 namespace {
 __device__ bool precedes(const float *x, int a, int b) {
     return a >= 0 && (b < 0 || x[a] > x[b] || (x[a] == x[b] && a < b));
-}
-__global__ void sorted_runs(const float *x, int *order, int n, size_t stride) {
-    __shared__ int ids[256];
-    int lane = threadIdx.x, i = blockIdx.x * 256 + lane;
-    x += blockIdx.z * stride;
-    ids[lane] = i < n ? i : -1;
-    __syncthreads();
-    for (int run = 2; run <= 256; run *= 2)
-        for (int gap = run / 2; gap; gap /= 2) {
-            int peer = lane ^ gap, a = ids[lane], b = ids[peer];
-            bool first = ((lane & run) == 0) == (lane < peer);
-            __syncthreads();
-            ids[lane] = (first ? precedes(x, b, a) : precedes(x, a, b)) ? b : a;
-            __syncthreads();
-        }
-    if (i < n)
-        order[blockIdx.z * size_t(n) + i] = ids[lane];
 }
 __global__ void merge_runs(const float *x, const int *src, int *dst, int n, int width, size_t stride) {
     int i = tid();
@@ -1977,7 +1590,7 @@ __global__ void draw_sorted(const int *order, int n, const double *params, const
 void sample_sorted(Stream s, const float *x, int n, const double *params, int *a, int *b, double *cdf,
                    double *totals, int *out) {
     dim3 grid((n + 255) / 256, 1, s.count);
-    sorted_runs<<<grid, 256, 0, s.handle>>>(x, a, n, s.stride);
+    sorted_runs<<<grid, 256, 0, s.handle>>>(x, a, n, 256, s.stride);
     for (int width = 256; width < n; width *= 2) {
         merge_runs<<<grid, 256, 0, s.handle>>>(x, a, b, n, width, s.stride);
         std::swap(a, b);
@@ -1985,8 +1598,6 @@ void sample_sorted(Stream s, const float *x, int n, const double *params, int *a
     mass_runs<<<grid, 256, 0, s.handle>>>(x, a, n, params, cdf, totals, s.stride);
     draw_sorted<<<s.count, 1, 0, s.handle>>>(a, n, params, cdf, totals, out);
 }
-} // namespace q4
-namespace q4 {
 namespace {
 __global__ void pack_proposals(Matrix source, Matrix target, const int2 *changes, int *map) {
     int2 change = changes[blockIdx.y];

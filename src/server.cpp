@@ -1,4 +1,4 @@
-#include "server.h"
+#include "chat.h"
 #include "stream_parser.h"
 #include <arpa/inet.h>
 #include <chrono>
@@ -140,67 +140,52 @@ void complete(int fd, Model &model, const Tokenizer &tok, PrefixCache &cache, Re
     emit({{"role", "assistant"}});
     std::mt19937_64 rng(req.has("seed") ? uint64_t(req.number("seed", 0)) : std::random_device{}());
     Generation stat;
-    if (lookup) {
-        stat.index.extend(model.trunk.tokens);
-        stat.set_literals(tok.tool_literals(req));
-        stat.add_sources(tok.edit_sources(req, tokens.size() * 12));
-    }
+    if (lookup)
+        index_prompt(stat, model, tok, req, tokens.size());
     model.update_shortlist(tokens);
-    int count = 0;
     NamedToolBoundary boundary;
     bool done = false;
     std::string held;
-    while (count < limit && !done) {
-        int k = std::min(drafts, limit - count - 1);
-        std::vector<int> generated;
-        if (size_t(count) < fixed.size()) {
-            auto literal =
-                std::span(fixed).subspan(count, std::min<size_t>(fixed.size() - count, limit - count));
-            prefill(model, literal, drafts > 0);
-            generated.assign(literal.begin(), literal.end());
-        } else
-            generated = generate_step(model, opt, rng, k, lookup, stat, drafts > 0);
-        for (int token : generated) {
-            count++;
-            if (token == tok.eos) {
-                done = true;
-                break;
-            }
-            const auto &piece = tok.decode(token);
-            held.append(piece, 0, fixed.empty() ? piece.size() : boundary.consume(piece));
-            size_t cut = held.npos;
-            for (auto &stop : stops)
-                cut = std::min(cut, held.find(stop));
-            if (cut != held.npos) {
-                parser.push(held.substr(0, cut));
-                held.clear();
-                done = true;
-                break;
-            }
-            if (boundary.complete) {
-                parser.push(held);
-                held.clear();
-                if (parser.tool) {
-                    try {
-                        parser.finish_tool();
-                    } catch (const std::exception &) {
-                        parser.invalid = true;
-                    }
-                }
-                done = true;
-                break;
-            }
-            size_t keep = 0;
-            for (auto &stop : stops)
-                for (size_t j = std::min(held.size(), stop.size() - 1); j > keep; j--)
-                    if (held.ends_with(std::string_view(stop).substr(0, j))) {
-                        keep = j;
-                        break;
-                    }
-            parser.push(std::string_view(held).substr(0, held.size() - keep));
-            held.erase(0, held.size() - keep);
+    int count = generate(model, opt, rng, limit, drafts, lookup, stat, drafts > 0, fixed, [&](int token) {
+        if (token == tok.eos) {
+            done = true;
+            return false;
         }
-    }
+        const auto &piece = tok.decode(token);
+        held.append(piece, 0, fixed.empty() ? piece.size() : boundary.consume(piece));
+        size_t cut = held.npos;
+        for (auto &stop : stops)
+            cut = std::min(cut, held.find(stop));
+        if (cut != held.npos) {
+            parser.push(held.substr(0, cut));
+            held.clear();
+            done = true;
+            return false;
+        }
+        if (boundary.complete) {
+            parser.push(held);
+            held.clear();
+            if (parser.tool) {
+                try {
+                    parser.finish_tool();
+                } catch (const std::exception &) {
+                    parser.invalid = true;
+                }
+            }
+            done = true;
+            return false;
+        }
+        size_t keep = 0;
+        for (auto &stop : stops)
+            for (size_t j = std::min(held.size(), stop.size() - 1); j > keep; j--)
+                if (held.ends_with(std::string_view(stop).substr(0, j))) {
+                    keep = j;
+                    break;
+                }
+        parser.push(std::string_view(held).substr(0, held.size() - keep));
+        held.erase(0, held.size() - keep);
+        return true;
+    });
     parser.push(held, true);
     auto finish = streaming::finish_reason(done, parser);
     if (model.trunk.tokens.size() == tokens.size() + count)

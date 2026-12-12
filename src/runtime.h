@@ -4,6 +4,11 @@
 namespace q4 {
 struct Model::Runtime {
     Stream s;
+    struct RestoreStream {
+        Stream &stream;
+        Stream previous = stream;
+        ~RestoreStream() { stream = previous; }
+    };
     struct Marker {
         std::string section;
         cudaEvent_t event;

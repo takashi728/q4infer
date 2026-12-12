@@ -54,9 +54,7 @@ void Model::setup_flash(const Gguf &g) {
                 "invalid LiLiCorr geometry");
         l.context = trunk.alloc(size_t(capacity) * d, d);
         l.pitch = 3 * d + 20 * l.width + 2 * l.mlp + 3 * l.factors + 32;
-        l.workspace =
-            allocations.emplace_back(std::make_unique<Device>(4 * l.pitch * (flash_block - 1) * l.top))
-                ->floats();
+        l.workspace = allocate(l.pitch * (flash_block - 1) * l.top);
     }
     for (auto tap : g.array("dflash.target_layers")) {
         require(tap < trunk_count &&
@@ -65,21 +63,7 @@ void Model::setup_flash(const Gguf &g) {
         tap_layers.push_back(tap);
     }
     require(!tap_layers.empty(), "missing target layers");
-    for (auto &[name, t] : g.tensors) {
-        auto key = "flash." + name;
-        if (name.find("norm.weight") != name.npos || name.ends_with("_conv_base") ||
-            name.ends_with(".bias")) {
-            std::vector<float> data;
-            for (size_t i = 0; i < t.rows(); i++) {
-                auto row = t.row(i);
-                data.insert(data.end(), row.begin(), row.end());
-            }
-            auto ptr = allocations.emplace_back(std::make_unique<Device>(data.size() * 4))->floats();
-            check(cudaMemcpy(ptr, data.data(), data.size() * 4, cudaMemcpyHostToDevice));
-            vectors[key] = {ptr, data.size()};
-        } else
-            weights[key] = upload(t, allocations);
-    }
+    load_weights(g, true);
     for (int i = 0; i < layers; i++) {
         int kv = fkv * fdim;
         flash_cache.emplace_back(trunk.alloc(size_t(capacity) * kv, kv),
@@ -89,16 +73,20 @@ void Model::setup_flash(const Gguf &g) {
         windows.push_back(swa ? num("attention.sliding_window") : 0);
     }
     if (int top = std::max(fselect, lattice.top)) {
-        sel_ids = (int *)allocations.emplace_back(std::make_unique<Device>(16 * top * 4))->p;
-        sel_runs = (int *)allocations
-                       .emplace_back(std::make_unique<Device>(size_t(16) * top * ((vocab + 255) / 256) * 4))
-                       ->p;
+        sel_ids = allocate<int>(16 * top);
+        sel_runs = allocate<int>(size_t(16) * top * ((vocab + 255) / 256));
         if (fselect)
             for (auto key : {"flash.selector_predecessor.weight", "flash.selector_successor.weight"}) {
                 auto m = weights.at(key);
                 require(m.cols == frank && m.rows == vocab && m.experts == 1, "bad selector table");
             }
     }
+}
+float *Model::flash_query_key(const std::string &name, const float *x, int heads) {
+    auto y = linear(name + ".weight", x, d, fdim * heads);
+    norm(rt->s, y, vec(name + "_norm.weight", fdim), y, fdim, heads, feps, true);
+    flash_rope(rt->s, y, heads, fdim, frot, positions, fbase);
+    return y;
 }
 void Model::encode_flash(float *features) {
     auto s = rt->s;
@@ -111,21 +99,14 @@ void Model::encode_flash(float *features) {
         used = base;
         std::string p = "flash.blk." + std::to_string(i) + ".";
         int width = fkv * fdim;
-        auto k = linear(p + "attn_k.weight", x, d, width), v = linear(p + "attn_v.weight", x, d, width);
-        norm(s, k, vec(p + "attn_k_norm.weight", fdim), k, fdim, fkv, feps, true);
-        flash_rope(s, k, fkv, fdim, frot, positions, fbase);
+        auto k = flash_query_key(p + "attn_k", x, fkv), v = linear(p + "attn_v.weight", x, d, width);
         inject_kv(s, k, flash_cache[i].first, positions, width);
         inject_kv(s, v, flash_cache[i].second, positions, width);
     }
 }
 void Model::build_diffusion(int count, bool compact) {
     require(flash_block && count <= flash_block, "draft exceeds DFlash block");
-    auto saved = rt->s;
-    struct Reset {
-        Stream &s;
-        Stream saved;
-        ~Reset() { s = saved; }
-    } reset{rt->s, saved};
+    Runtime::RestoreStream reset{rt->s};
     rt->s.count = count;
     rt->s.stride = available;
     auto s = rt->s;
@@ -152,13 +133,9 @@ void Model::build_diffusion(int count, bool compact) {
         auto z = buffer(d);
         norm(s, x, vec(p + "attn_norm.weight", d), z, d, 1, feps);
         z = conv_side("attn", z, coef, 0);
-        auto q = linear(p + "attn_q.weight", z, d, fdim * fheads);
-        auto k = linear(p + "attn_k.weight", z, d, fdim * fkv);
+        auto q = flash_query_key(p + "attn_q", z, fheads);
+        auto k = flash_query_key(p + "attn_k", z, fkv);
         auto v = linear(p + "attn_v.weight", z, d, fdim * fkv);
-        norm(s, q, vec(p + "attn_q_norm.weight", fdim), q, fdim, fheads, feps, true);
-        norm(s, k, vec(p + "attn_k_norm.weight", fdim), k, fdim, fkv, feps, true);
-        flash_rope(s, q, fheads, fdim, frot, positions, fbase);
-        flash_rope(s, k, fkv, fdim, frot, positions, fbase);
         int span = (windows[i] ? std::min(graph_context, windows[i]) : graph_context) + count;
         auto scores = buffer(size_t(span) * fheads), a = buffer(fdim * fheads);
         diffusion_attention(s, q, k, v, flash_cache[i].first, flash_cache[i].second, scores, a, fheads, fkv,
@@ -174,27 +151,19 @@ void Model::build_diffusion(int count, bool compact) {
     }
     used = d;
     norm(s, x, vec("flash.output_norm.weight", d), x, d, 1, feps);
-    auto m = short_ids ? shortlist
-                       : weights.at(weights.contains("flash.output.weight") ? "flash.output.weight"
-                                                                            : "output.weight");
-    require(m.rows == (short_ids ? shortlist.rows : vocab) && m.cols == d, "invalid DFlash head");
-    auto logits = buffer(m.rows);
-    project(s, m, x, logits);
+    auto scores = readout(Pass::Diffuse, x);
     if (!compact) {
-        if (short_ids)
-            scatter_logits(s, logits, short_ids, m.rows, predictions, vocab);
-        else
-            check(cudaMemcpy2DAsync(predictions, vocab * 4, logits, available * 4, vocab * 4, count,
-                                    cudaMemcpyDeviceToDevice, s));
+        copy_logits(s, scores, 0);
     } else if (lattice.width && count == flash_block) {
-        correct_lattice(logits, m.rows, x);
+        correct_lattice(scores.data, scores.rows, x);
     } else if (fselect) {
         auto gate = linear("flash.selector_hidden.weight", x, d, frank);
-        top_candidates(s, logits, m.rows, fselect, sel_runs, sel_ids);
-        select_chain(s, logits, sel_ids, short_ids, gate, weights.at("flash.selector_predecessor.weight"),
+        top_candidates(s, scores.data, scores.rows, fselect, sel_runs, sel_ids);
+        select_chain(s, scores.data, sel_ids, scores.map, gate,
+                     weights.at("flash.selector_predecessor.weight"),
                      weights.at("flash.selector_successor.weight"), fselect, ids, winners);
     } else
-        argmax(s, logits, m.rows, arg_scratch, winners, short_ids);
+        argmax(s, scores.data, scores.rows, arg_scratch, winners, scores.map);
 }
 std::vector<int> Model::diffuse(int anchor, int drafts) {
     int n = std::min(drafts + 1, flash_block);
@@ -204,9 +173,6 @@ std::vector<int> Model::diffuse(int anchor, int drafts) {
     auto result = predict(noise, Pass::Diffuse);
     return {result.begin() + 1, result.end()};
 }
-} // namespace q4
-
-namespace q4 {
 void Model::correct_lattice(const float *logits, int vocab_size, const float *hidden) {
     auto l = lattice;
     auto s = rt->s;

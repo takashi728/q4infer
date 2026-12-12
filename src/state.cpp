@@ -3,42 +3,48 @@ namespace q4 {
 float *State::alloc(size_t n, size_t row, unsigned period) {
     return regions.emplace_back(std::make_unique<Region>(std::max(n, size_t(1)), row, period))->data.floats();
 }
+namespace {
+// A zero-length prefix visits just the dense recurrent state. Checkpoints
+// use that same layout on the device while prefix snapshots include live KV.
+size_t visit(const State &state, size_t pos, auto transfer) {
+    size_t offset = 0;
+    for (const auto &r : state.regions) {
+        auto n = r->live(pos);
+        if (n)
+            transfer(r->data.floats(), offset, n);
+        offset += n;
+    }
+    return offset;
+}
+size_t words(const State &state, size_t pos) {
+    return visit(state, pos, [](float *, size_t, size_t) {});
+}
+void save_words(const State &state, size_t pos, float *dst) {
+    visit(state, pos, [&](const float *src, size_t off, size_t n) {
+        check(cudaMemcpyAsync(dst + off, src, n * sizeof(float), cudaMemcpyDefault));
+    });
+    check(cudaStreamSynchronize(nullptr));
+}
+void restore_words(State &state, size_t pos, const float *src) {
+    visit(state, pos, [&](float *dst, size_t off, size_t n) {
+        check(cudaMemcpyAsync(dst, src + off, n * sizeof(float), cudaMemcpyDefault));
+    });
+    check(cudaStreamSynchronize(nullptr));
+}
+} // namespace
 size_t State::snapshot_bytes() const {
-    size_t words = tokens.size() + logits.size();
-    for (auto &r : regions)
-        words += r->live(tokens.size());
-    return words * 4;
+    return 4 * (tokens.size() + logits.size() + words(*this, tokens.size()));
 }
 Snapshot State::save() const {
     Snapshot snap{next_id, tokens, {}, logits};
-    size_t size = 0;
-    for (auto &r : regions)
-        size += r->live(tokens.size());
-    snap.data.resize(size);
-    size_t at = 0;
-    for (auto &r : regions) {
-        auto n = r->live(tokens.size());
-        if (n)
-            check(cudaMemcpyAsync(snap.data.data() + at, r->data.p, 4 * n, cudaMemcpyDeviceToHost));
-        at += n;
-    }
-    check(cudaStreamSynchronize(nullptr));
+    snap.data.resize(words(*this, tokens.size()));
+    save_words(*this, tokens.size(), snap.data.data());
     return snap;
 }
 void State::restore(const Snapshot &snap) {
-    size_t n = 0;
-    for (auto &r : regions)
-        n += r->live(snap.tokens.size());
-    require(n == snap.data.size(), "snapshot shape mismatch");
+    require(words(*this, snap.tokens.size()) == snap.data.size(), "snapshot shape mismatch");
     verified_count = 0;
-    size_t at = 0;
-    for (auto &r : regions) {
-        auto len = r->live(snap.tokens.size());
-        if (len)
-            check(cudaMemcpyAsync(r->data.p, snap.data.data() + at, 4 * len, cudaMemcpyHostToDevice));
-        at += len;
-    }
-    check(cudaStreamSynchronize(nullptr));
+    restore_words(*this, snap.tokens.size(), snap.data.data());
     next_id = snap.next_id;
     logits = snap.logits;
     tokens = snap.tokens;
@@ -53,18 +59,9 @@ void State::reset() {
     logits.clear();
 }
 void State::checkpoint() {
-    size_t words = 0;
-    for (auto &r : regions)
-        if (!r->stride)
-            words += r->words;
     if (!backup)
-        backup = std::make_unique<Device>(words * 4);
-    size_t at = 0;
-    for (auto &r : regions)
-        if (!r->stride) {
-            check(cudaMemcpy(backup->floats() + at, r->data.p, r->words * 4, cudaMemcpyDeviceToDevice));
-            at += r->words;
-        }
+        backup = std::make_unique<Device>(words(*this, 0) * 4);
+    save_words(*this, 0, backup->floats());
     saved_next = next_id;
     saved_length = tokens.size();
     saved_logits = logits;
@@ -72,12 +69,7 @@ void State::checkpoint() {
 void State::rewind() {
     require(backup && saved_length <= tokens.size(), "missing transaction checkpoint");
     verified_count = 0;
-    size_t at = 0;
-    for (auto &r : regions)
-        if (!r->stride) {
-            check(cudaMemcpy(r->data.p, backup->floats() + at, r->words * 4, cudaMemcpyDeviceToDevice));
-            at += r->words;
-        }
+    restore_words(*this, 0, backup->floats());
     next_id = saved_next;
     tokens.resize(saved_length);
     logits = saved_logits;

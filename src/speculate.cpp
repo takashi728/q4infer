@@ -85,6 +85,16 @@ std::vector<int> lookup(std::span<const int> prefix, int limit) {
 static uint64_t extend_hash(uint64_t hash, int token) {
     return hash * 11400714819323198485ull + uint32_t(token) + 1;
 }
+// Enumerate suffixes ending at the anchor, shortest first, in index hash order.
+static void suffixes(std::span<const int> history, int anchor, auto visit) {
+    uint64_t hash = extend_hash(1, anchor);
+    for (int length = 1;; ++length) {
+        visit(length, hash);
+        if (length >= 16 || length > history.size())
+            return;
+        hash = extend_hash(hash, history[history.size() - length]);
+    }
+}
 void Generation::set_literals(const std::vector<std::vector<int>> &patterns) {
     for (auto &ids : patterns)
         for (size_t end = 1; end < ids.size(); end++) {
@@ -95,29 +105,21 @@ void Generation::set_literals(const std::vector<std::vector<int>> &patterns) {
         }
 }
 std::vector<int> Generation::literal(std::span<const int> history, int anchor, int limit) const {
-    uint64_t hash = extend_hash(1, anchor);
     const std::vector<int> *best = nullptr;
-    for (int n = 0;; n++) {
-        auto it = literal_tails.find(hash);
-        if (it != literal_tails.end())
+    suffixes(history, anchor, [&](int, uint64_t hash) {
+        if (auto it = literal_tails.find(hash); it != literal_tails.end())
             best = &it->second;
-        if (n == 15 || n == history.size())
-            break;
-        hash = extend_hash(hash, history[history.size() - n - 1]);
-    }
+    });
     if (!best)
         return {};
     return {best->begin(), best->begin() + std::min<size_t>(limit, best->size())};
 }
 void ContextIndex::extend(std::span<const int> history) {
-    for (; indexed < history.size(); ++indexed) {
-        uint64_t hash = 1;
-        for (int n = 0; n < 16 && size_t(n) <= indexed; ++n) {
-            hash = extend_hash(hash, history[indexed - n]);
-            if (n >= 1)
+    for (; indexed < history.size(); ++indexed)
+        suffixes(history.first(indexed), history[indexed], [&](int length, uint64_t hash) {
+            if (length > 1)
                 end_positions[hash] = indexed;
-        }
-    }
+        });
 }
 std::vector<int> ContextIndex::propose(std::span<const int> history, int anchor, int limit) {
     extend(history);
@@ -127,17 +129,17 @@ std::vector<int> ContextIndex::propose(std::span<const int> history, int anchor,
 std::vector<int> ContextIndex::match(std::span<const int> history, int anchor, std::span<const int> source,
                                      int limit, int &order, bool overlap) const {
     order = 0;
-    uint64_t hash = extend_hash(1, anchor);
     int end = -1;
-    for (int n = 1; n < 16 && n <= history.size(); ++n) {
-        hash = extend_hash(hash, history[history.size() - n]);
+    suffixes(history, anchor, [&](int length, uint64_t hash) {
+        if (length == 1)
+            return;
         auto it = end_positions.find(hash);
         if (it != end_positions.end() &&
             (overlap || (it->second + 1 < source.size() && source[it->second + 1] >= 0))) {
             end = it->second;
-            order = n + 1;
+            order = length;
         }
-    }
+    });
     if (end < 0)
         return {};
     // Overlapping matches continue periodically through the new anchor.
@@ -307,7 +309,7 @@ PrefixCache::Entry *PrefixCache::find(const std::string &session, std::span<cons
     const auto it = sessions.find(session);
     Entry *hit = nullptr;
     if (it != sessions.end()) {
-        auto *n = &it->second;
+        auto *n = &it->second.root;
         size_t at = 0;
         while (at < tokens.size()) {
             auto child = n->children.find(tokens[at]);
@@ -330,7 +332,7 @@ size_t PrefixCache::restore(Model &m, const std::string &session, std::span<cons
         m.reset();
         return 0;
     }
-    hit->stamp = ++clock;
+    sessions.at(session).stamp = ++clock;
     m.trunk.restore(hit->trunk);
     m.draft.restore(hit->draft);
     return hit->trunk.tokens.size();
@@ -346,36 +348,19 @@ void PrefixCache::store(Model &m, const std::string &session) {
         existing && existing->trunk.tokens.size() == m.trunk.tokens.size() ? existing->bytes : 0;
     // Charge the net replacement before evicting other sessions.
     while (!fits(used - replaced, bytes, budget) && !sessions.empty()) {
-        auto oldest = sessions.end();
-        uint64_t minimum = UINT64_MAX;
-        size_t removed = 0;
-        for (auto it = sessions.begin(); it != sessions.end(); ++it) {
-            if (it->first == session && sessions.size() > 1)
-                continue;
-            uint64_t latest = 0;
-            size_t bytes = 0;
-            auto walk = [&](auto &&self, Node &n) -> void {
-                if (n.entry) {
-                    latest = std::max(latest, n.entry->stamp);
-                    bytes += n.entry->bytes;
-                }
-                for (auto &[key, child] : n.children)
-                    self(self, *child);
-            };
-            walk(walk, it->second);
-            if (latest < minimum) {
-                minimum = latest;
-                oldest = it;
-                removed = bytes;
-            }
-        }
+        // Evict inactive sessions first, in order of last successful access.
+        auto oldest = std::min_element(sessions.begin(), sessions.end(), [&](const auto &a, const auto &b) {
+            return std::pair{a.first == session, a.second.stamp} <
+                   std::pair{b.first == session, b.second.stamp};
+        });
         if (oldest->first == session)
             replaced = 0;
+        used -= oldest->second.bytes;
         sessions.erase(oldest);
-        used -= removed;
     }
-    auto entry = std::make_unique<Entry>(Entry{m.trunk.save(), m.draft.save(), bytes, ++clock});
-    auto *n = &sessions[session];
+    auto entry = std::make_unique<Entry>(Entry{m.trunk.save(), m.draft.save(), bytes});
+    auto &owner = sessions[session];
+    auto *n = &owner.root;
     std::span<const int> tail = m.trunk.tokens;
     while (!tail.empty()) {
         auto &link = n->children[tail[0]];
@@ -399,9 +384,9 @@ void PrefixCache::store(Model &m, const std::string &session) {
         n = link.get();
         tail = tail.subspan(same);
     }
-    if (n->entry)
-        used -= n->entry->bytes;
-    used += entry->bytes;
+    used = used - replaced + bytes;
+    owner.bytes = owner.bytes - replaced + bytes;
+    owner.stamp = ++clock;
     n->entry = std::move(entry);
 }
 } // namespace q4

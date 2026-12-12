@@ -62,33 +62,12 @@ Model::Model(const Gguf &g, const Gguf *adapter, int cap, bool optimized_head, c
                 "inconsistent PLE geometry");
         require(ple->sizes.size() * ple->matrix.cols == d, "PLE feature width mismatch");
     }
-    auto weights_from = [&](const Gguf &file) {
-        for (auto &[name, t] : file.tensors) {
-            if (name == "per_layer_token_embd.weight")
-                continue;
-            bool small = name.find("norm") != std::string::npos || name.ends_with(".ssm_a") ||
-                         name.ends_with(".ssm_dt.bias") || name.ends_with("conv1d.weight");
-            if (small) {
-                std::vector<float> v;
-                for (size_t row = 0; row < t.rows(); row++) {
-                    auto a = t.row(row);
-                    v.insert(v.end(), a.begin(), a.end());
-                }
-                auto *ptr = allocations.emplace_back(std::make_unique<Device>(v.size() * 4))->floats();
-                check(cudaMemcpy(ptr, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
-                vectors.emplace(name, std::pair{ptr, v.size()});
-            } else {
-                require(!weights.contains(name), "duplicate parameter " + name);
-                weights[name] = upload(t, allocations);
-            }
-        }
-    };
-    weights_from(g);
+    load_weights(g);
     if (adapter) {
         require(adapter->tensors.size() == 2 && adapter->tensors.contains("output.weight.lora_a") &&
                     adapter->tensors.contains("output.weight.lora_b"),
                 "expected output repair adapter");
-        weights_from(*adapter);
+        load_weights(*adapter);
         alpha = adapter->number("adapter.lora.alpha") / weights.at("output.weight.lora_a").rows;
     }
     if (optimized_head && d % 32 == 0) {
@@ -102,13 +81,17 @@ Model::Model(const Gguf &g, const Gguf *adapter, int cap, bool optimized_head, c
         size_t padded = size_t((rows + 7) / 8) * 8;
         bool packed = d % 128 == 0;
         auto size = packed ? padded * d / 2 : size_t(rows) * row_bytes(2, d);
-        auto data = allocations.emplace_back(std::make_unique<Device>(size))->p;
-        auto scales =
-            packed ? allocations.emplace_back(std::make_unique<Device>(padded * d / 16))->p : nullptr;
-        shortlist = {static_cast<uint8_t *>(data),  d, rows, 1, 2, 18, 32, packed ? 8 : 1,
-                     static_cast<uint8_t *>(scales)};
-        short_ids = (int *)allocations.emplace_back(std::make_unique<Device>(rows * 4))->p;
-        row_updates = (int2 *)allocations.emplace_back(std::make_unique<Device>(rows * sizeof(int2)))->p;
+        shortlist = {allocate<uint8_t>(size),
+                     d,
+                     rows,
+                     1,
+                     2,
+                     18,
+                     32,
+                     packed ? 8 : 1,
+                     packed ? allocate<uint8_t>(padded * d / 16) : nullptr};
+        short_ids = allocate<int>(rows);
+        row_updates = allocate<int2>(rows);
         std::vector<int2> changes;
         for (int i = 0; i < rows; i++)
             changes.push_back({i, shortlist_tokens[i]});
@@ -152,30 +135,51 @@ Model::Model(const Gguf &g, const Gguf *adapter, int cap, bool optimized_head, c
     last_logits = trunk.alloc(vocab);
     hidden = trunk.alloc(d * h);
     draft_hidden = draft.alloc(d * h);
-    auto alloc = [&](size_t n) {
-        return allocations.emplace_back(std::make_unique<Device>(n * 4))->floats();
-    };
     available = size_t(96) * (d * h + sd * vh + ff * k) + size_t(cap) * 2 + 2 * vocab + 65536;
     available += size_t((std::min(cap, att.top * 2) + 31) / 32) * att.heads * (att.dim + 2) +
                  2 * std::min(cap, att.top * 2);
     auto &stream = rt->s;
     stream.quant_pitch = (std::max({2 * d * h, ff * k, sd * vh, att.heads * att.dim, d * 16}) + 31) / 32;
-    stream.quant = alloc(16 * stream.quant_pitch * 9);
-    stream.expert_jobs = alloc(16 * k * 17);
+    stream.quant = allocate(16 * stream.quant_pitch * 9);
+    stream.expert_jobs = allocate(16 * k * 17);
     if (flash_block)
         available += size_t(fheads) * (capacity + 16) + size_t(tap_layers.size()) * d;
-    workspace = alloc(16 * available);
-    predictions = alloc(size_t(16) * vocab);
-    previous_hidden = alloc(17 * d * h);
-    saved_draft = alloc(d * h);
+    workspace = allocate(16 * available);
+    predictions = allocate(size_t(16) * vocab);
+    previous_hidden = allocate(17 * d * h);
+    saved_draft = allocate(d * h);
     wide_outputs = previous_hidden + d * h;
-    sampling_params = (double *)alloc(38);
-    forced_ids = (int *)alloc(16);
-    ids = (int *)alloc(16);
-    positions = (int *)alloc(16);
-    winners = (int *)alloc(16);
-    arg_scratch = (int *)alloc(16 * ((vocab + 1023) / 1024));
-    row_ids = (uint64_t *)alloc(32 * (ple ? ple->sizes.size() : 1));
+    sampling_params = allocate<double>(19);
+    forced_ids = allocate<int>(16);
+    ids = allocate<int>(16);
+    positions = allocate<int>(16);
+    winners = allocate<int>(16);
+    arg_scratch = allocate<int>(16 * ((vocab + 1023) / 1024));
+    row_ids = allocate<uint64_t>(16 * (ple ? ple->sizes.size() : 1));
+}
+void Model::load_weights(const Gguf &file, bool flash) {
+    for (auto &[name, t] : file.tensors) {
+        if (!flash && name == "per_layer_token_embd.weight")
+            continue;
+        auto key = flash ? "flash." + name : name;
+        bool vector = flash ? name.find("norm.weight") != name.npos || name.ends_with("_conv_base") ||
+                                  name.ends_with(".bias")
+                            : name.find("norm") != name.npos || name.ends_with(".ssm_a") ||
+                                  name.ends_with(".ssm_dt.bias") || name.ends_with("conv1d.weight");
+        if (!vector) {
+            require(!weights.contains(key), "duplicate parameter " + key);
+            weights[key] = upload(t, allocations);
+            continue;
+        }
+        std::vector<float> data;
+        for (size_t row = 0; row < t.rows(); ++row) {
+            auto v = t.row(row);
+            data.insert(data.end(), v.begin(), v.end());
+        }
+        auto ptr = allocate(data.size());
+        check(cudaMemcpy(ptr, data.data(), data.size() * sizeof(float), cudaMemcpyHostToDevice));
+        vectors.emplace(key, std::pair{ptr, data.size()});
+    }
 }
 void Model::pack_rows(std::vector<int2> changes) {
     if (changes.empty())
@@ -326,8 +330,7 @@ void Model::layer(int i, float *wide, int slot) {
         auto y = buffer(inner);
         delta(s, c, b, vec(p + "ssm_a", vh), vec(p + "ssm_dt.bias", vh), a, l.delta, y, sd, kh, vh, att.eps,
               l.journal);
-        norm(s, y, vec(p + "ssm_norm.weight", sd), y, sd, vh, att.eps, true);
-        sigmoid_product(s, y, z, inner);
+        norm(s, y, vec(p + "ssm_norm.weight", sd), y, sd, vh, att.eps, true, z);
         output = linear(p + "ssm_out.weight", y, inner, d);
     } else {
         auto a = att;
@@ -382,15 +385,8 @@ void Model::build(int count, Pass pass, bool compact) {
         wide = workspace;
     }
     s.verify = pass == Pass::Verify;
+    Runtime::RestoreStream reset{rt->s};
     rt->s = s;
-    struct RestoreStream {
-        Stream &stream;
-        ~RestoreStream() {
-            stream.count = 1;
-            stream.stride = 0;
-            stream.verify = false;
-        }
-    } reset{rt->s};
     if (pass == Pass::Chain) {
         check(cudaMemcpyAsync(saved_draft, draft_hidden, n * 4, cudaMemcpyDeviceToDevice, s));
         check(cudaMemcpyAsync(draft_hidden, hidden, n * 4, cudaMemcpyDeviceToDevice, s));
@@ -453,20 +449,8 @@ void Model::build(int count, Pass pass, bool compact) {
                                                              : "hc_head_";
         auto [mixed, unused] = hc(p, wide, true);
         rt->mark("LM head");
-        const bool reduced = (pass == Pass::Draft || pass == Pass::Chain) && short_ids;
-        float *logits;
-        if (reduced) {
-            logits = buffer(shortlist.rows);
-            project(s, shortlist, mixed, logits);
-        } else
-            logits = linear(weights.contains("output.weight") ? "output.weight" : "token_embd.weight", mixed,
-                            d, vocab);
-        if (alpha && !reduced) {
-            int r = weights.at("output.weight.lora_a").rows;
-            auto a = linear("output.weight.lora_a", mixed, d, r);
-            auto b = linear("output.weight.lora_b", a, r, vocab);
-            add_scaled(s, logits, b, alpha, vocab);
-        }
+        auto scores = readout(pass, mixed);
+        auto logits = scores.data;
         if (pass == Pass::Verify)
             rt->verify_rows[rt->capture_key] = logits;
         if (!mtp && !compare_ids)
@@ -476,23 +460,48 @@ void Model::build(int count, Pass pass, bool compact) {
             if (sample_count) {
                 sample_scores(s, logits);
             } else
-                argmax(s, logits, reduced ? shortlist.rows : vocab, arg_scratch, winners + j,
-                       reduced ? short_ids : nullptr);
+                argmax(s, logits, scores.rows, arg_scratch, winners + j, scores.map);
             if (compare_ids) {
                 verify_ids(s, ids, winners);
                 retain_logits(s, winners, logits, last_logits, vocab);
             }
-        } else if (reduced)
-            scatter_logits(s, logits, short_ids, shortlist.rows, predictions + size_t(j) * vocab, vocab);
-        else
-            check(cudaMemcpy2DAsync(predictions + size_t(j) * vocab, vocab * 4, logits,
-                                    s.count > 1 ? s.stride * 4 : vocab * 4, vocab * 4, s.count,
-                                    cudaMemcpyDeviceToDevice, s));
+        } else
+            copy_logits(s, scores, j);
         if (pass == Pass::Chain)
             advance_chain(s, forced_ids, ids, winners, j, count);
     }
     if (pass == Pass::Chain)
         check(cudaMemcpyAsync(draft_hidden, saved_draft, n * 4, cudaMemcpyDeviceToDevice, s));
+}
+Model::Scores Model::readout(Pass pass, const float *x) {
+    bool flash = pass == Pass::Diffuse;
+    bool reduced = short_ids && (flash || pass == Pass::Draft || pass == Pass::Chain);
+    auto m = shortlist;
+    if (!reduced) {
+        const char *name = flash && weights.contains("flash.output.weight") ? "flash.output.weight"
+                           : flash || weights.contains("output.weight")     ? "output.weight"
+                                                                            : "token_embd.weight";
+        m = weights.at(name);
+        require(m.rows == vocab && m.cols == d && (flash || m.experts == 1),
+                "invalid output matrix geometry");
+    }
+    auto logits = buffer(m.rows);
+    project(rt->s, m, x, logits);
+    if (alpha && !flash && !reduced) {
+        int r = weights.at("output.weight.lora_a").rows;
+        auto a = linear("output.weight.lora_a", x, d, r);
+        auto b = linear("output.weight.lora_b", a, r, vocab);
+        add_scaled(rt->s, logits, b, alpha, vocab);
+    }
+    return {logits, m.rows, reduced ? short_ids : nullptr};
+}
+void Model::copy_logits(Stream s, Scores scores, int row) {
+    auto dest = predictions + size_t(row) * vocab;
+    if (scores.map)
+        scatter_logits(s, scores.data, scores.map, scores.rows, dest, vocab);
+    else
+        check(cudaMemcpy2DAsync(dest, vocab * 4, scores.data, (s.count > 1 ? s.stride : vocab) * 4, vocab * 4,
+                                s.count, cudaMemcpyDeviceToDevice, s));
 }
 const std::vector<float> &Model::current_logits() {
     require(!trunk.tokens.empty(), "empty target history");
@@ -529,20 +538,18 @@ std::pair<int, int> Model::decide(std::span<const int> input, bool verify, int t
 void Model::prepare_sampling(int top_k, std::span<const double> params) {
     int k = std::min(top_k, vocab);
     sample_count = std::min(k, 65);
-    if (sample_count == 65) {
-        if (!sort_a) {
-            auto mem = [&](size_t n) { return allocations.emplace_back(std::make_unique<Device>(n))->p; };
-            sort_a = (int *)mem(size_t(vocab) * 16 * 4);
-            sort_b = (int *)mem(size_t(vocab) * 16 * 4);
-            cdf = (double *)mem(size_t(vocab) * 16 * 8);
-            mass = (double *)mem(size_t((vocab + 255) / 256) * 16 * 8);
-        }
+    if (sample_count == 65 && !sort_a) {
+        size_t n = size_t(vocab) * 16;
+        sort_a = allocate<int>(n);
+        sort_b = allocate<int>(n);
+        cdf = allocate<double>(n);
+        mass = allocate<double>(size_t((vocab + 255) / 256) * 16);
     }
     if (sample_count) {
         if (sample_count < 65 && !sampling_runs) {
             size_t n = size_t(16) * 64 * ((vocab + 255) / 256);
-            sampling_runs = (int *)allocations.emplace_back(std::make_unique<Device>(n * 4))->p;
-            sampling_ids = (int *)allocations.emplace_back(std::make_unique<Device>(16 * 64 * 4))->p;
+            sampling_runs = allocate<int>(n);
+            sampling_ids = allocate<int>(16 * 64);
         }
         require(params.size() >= 3 && params.size() <= 18, "missing sampling parameters");
         std::copy(params.begin(), params.end(), rt->sampler.begin());
@@ -594,19 +601,12 @@ std::vector<std::vector<float>> Model::run(std::span<const int> input, Pass pass
         require(t >= 0 && t < vocab, "token id outside vocabulary");
     trunk.verified_count = 0;
     if (pass == Pass::Verify) {
-        auto trail = [&](size_t n) {
-            return allocations.emplace_back(std::make_unique<Device>(std::max<size_t>(1, n) * 15 * 4))
-                ->floats();
-        };
+        auto trail = [&](size_t n) { return allocate(std::max<size_t>(1, n) * 15); };
         for (auto &l : layers)
             if (l.recurrent && !l.journal.initial) {
                 l.conv_trail = trail(size_t(kernel - 1) * sd * (2 * kh + vh));
-                l.journal.initial =
-                    allocations.emplace_back(std::make_unique<Device>(size_t(sd) * sd * vh * 4))->floats();
-                l.journal.inputs = allocations
-                                       .emplace_back(std::make_unique<Device>(size_t(16) * 4 *
-                                                                              ((2 * kh + vh) * sd + 2 * vh)))
-                                       ->floats();
+                l.journal.initial = allocate(size_t(sd) * sd * vh);
+                l.journal.inputs = allocate(size_t(16) * ((2 * kh + vh) * sd + 2 * vh));
             }
         for (auto &l : layers)
             if (l.has_ple && !l.ple_trail)

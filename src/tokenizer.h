@@ -3,6 +3,17 @@
 #include <unordered_map>
 namespace q4 {
 std::string reasoning_effort(const Json &);
+struct QuotedString {
+    bool quoted = false, escaped = false;
+    void consume(char c) {
+        if (escaped)
+            escaped = false;
+        else if (quoted && c == '\\')
+            escaped = true;
+        else if (c == '"')
+            quoted = !quoted;
+    }
+};
 // A named call ends at the outer JSON object, even when a token includes trailing text.
 class NamedToolBoundary {
   public:
@@ -11,17 +22,10 @@ class NamedToolBoundary {
             return 0;
         for (size_t i = 0; i < piece.size(); ++i) {
             char c = piece[i];
-            if (quoted) {
-                if (escaped)
-                    escaped = false;
-                else if (c == '\\')
-                    escaped = true;
-                else if (c == '"')
-                    quoted = false;
-            } else if (c == '{')
+            if (string.quoted || (depth && c == '"'))
+                string.consume(c);
+            else if (c == '{')
                 ++depth;
-            else if (depth && c == '"')
-                quoted = true;
             else if (depth && c == '}' && --depth == 0) {
                 complete = true;
                 return i + 1;
@@ -33,7 +37,7 @@ class NamedToolBoundary {
 
   private:
     int depth{};
-    bool quoted{}, escaped{};
+    QuotedString string;
 };
 
 class Tokenizer {
@@ -48,6 +52,7 @@ class Tokenizer {
     int eos;
 
   private:
+    void append(std::vector<int> &, std::string_view, bool marker = false) const;
     std::vector<std::string> decoded;
     std::unordered_map<std::string, int> pieces, special;
     std::unordered_map<uint64_t, int> ranks;

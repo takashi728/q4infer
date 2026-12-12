@@ -1,6 +1,5 @@
 #pragma once
 #include "ple.h"
-#include "lilicorr.h"
 #include "state.h"
 namespace q4 {
 enum class Pass { Trunk, Verify, Draft, Teacher, Align, Diffuse, Prefill, Chain };
@@ -54,6 +53,14 @@ class Model {
     Lattice lattice;
     void correct_lattice(const float *, int, const float *);
     void setup_flash(const Gguf &);
+    float *flash_query_key(const std::string &, const float *, int);
+    struct Scores {
+        float *data;
+        int rows;
+        const int *map;
+    };
+    Scores readout(Pass, const float *);
+    void copy_logits(Stream, Scores, int);
     void encode_flash(float *);
     void build_diffusion(int, bool);
     Matrix shortlist{};
@@ -67,6 +74,10 @@ class Model {
     std::map<std::string, Matrix> weights;
     std::map<std::string, std::pair<float *, size_t>> vectors;
     std::vector<std::unique_ptr<Device>> allocations;
+    template <class T = float> T *allocate(size_t count) {
+        return static_cast<T *>(allocations.emplace_back(std::make_unique<Device>(count * sizeof(T)))->p);
+    }
+    void load_weights(const Gguf &, bool flash = false);
     std::unique_ptr<Ple> ple;
     std::vector<Layer> layers;
     struct Runtime;
