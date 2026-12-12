@@ -91,7 +91,7 @@ struct Parser {
     std::function<void(O)> emit;
     const Json &request;
     std::string id;
-    bool thinking, tool = false;
+    bool thinking, named_json, tool = false;
     std::string pending, body, name;
     size_t sent = 0;
     int index = 0;
@@ -264,6 +264,8 @@ struct Parser {
             std::vector<std::string_view> tags =
                 tool ? std::vector<std::string_view>{"</tool_call>"}
                      : std::vector<std::string_view>{"<think>", "</think>", "<tool_call>"};
+            if (tool && named_json)
+                tags.clear();
             size_t at = pending.size();
             std::string_view found;
             for (auto t : tags) {
@@ -312,9 +314,11 @@ struct Parser {
     }
 };
 void complete(int fd, Model &model, const Tokenizer &tok, PrefixCache &cache, Request &r, int drafts,
-              uint64_t seq, bool &streaming) {
+              bool lookup, uint64_t seq, bool &streaming) {
     auto &req = r.body;
-    auto tokens = tok.chat(req);
+    auto fixed = tok.forced_tool_prefix(req);
+    size_t schema = 0;
+    auto tokens = tok.chat(req, &schema);
     require(tokens.size() < model.capacity, "prompt exceeds context capacity");
     int limit = req.number("max_completion_tokens", req.number("max_tokens", 256));
     require(limit > 0, "invalid token limit");
@@ -342,6 +346,8 @@ void complete(int fd, Model &model, const Tokenizer &tok, PrefixCache &cache, Re
     while (pos < tokens.size()) {
         constexpr size_t checkpoint = 1024;
         size_t n = std::min(tokens.size() - pos, checkpoint - pos % checkpoint);
+        if (req.has("tools") && pos < schema)
+            n = std::min(n, schema - pos);
         prefill(model, std::span(tokens).subspan(pos, n), drafts > 0);
         pos += n;
         cache.store(model, session);
@@ -366,30 +372,58 @@ void complete(int fd, Model &model, const Tokenizer &tok, PrefixCache &cache, Re
         if (stream)
             event(envelope(A{O{{"delta", d}, {"index", 0}, {"finish_reason", nullptr}}}));
     };
-    Parser parser{emit, req, id, reasoning_effort(req) != "off"};
+    Parser parser{emit, req, id, reasoning_effort(req) != "off", !fixed.empty()};
     emit({{"role", "assistant"}});
     std::mt19937_64 rng(req.has("seed") ? uint64_t(req.number("seed", 0)) : std::random_device{}());
     Generation stat;
+    if (lookup) {
+        stat.index.extend(model.trunk.tokens);
+        stat.set_literals(tok.tool_literals(req));
+        stat.add_sources(tok.edit_sources(req, tokens.size() * 12));
+    }
+    model.update_shortlist(tokens);
     int count = 0;
     std::string finish = "length";
+    NamedToolBoundary boundary;
     bool done = false;
     std::string held;
     while (count < limit && !done) {
         int k = std::min(drafts, limit - count - 1);
-        auto generated = generate_step(model, opt, rng, k, true, stat, drafts > 0);
+        std::vector<int> generated;
+        if (size_t(count) < fixed.size()) {
+            auto literal =
+                std::span(fixed).subspan(count, std::min<size_t>(fixed.size() - count, limit - count));
+            prefill(model, literal, drafts > 0);
+            generated.assign(literal.begin(), literal.end());
+        } else
+            generated = generate_step(model, opt, rng, k, lookup, stat, drafts > 0);
         for (int token : generated) {
             count++;
             if (token == tok.eos) {
                 done = true;
                 break;
             }
-            held += tok.decode(token);
+            const auto &piece = tok.decode(token);
+            held.append(piece, 0, fixed.empty() ? piece.size() : boundary.consume(piece));
             size_t cut = held.npos;
             for (auto &stop : stops)
                 cut = std::min(cut, held.find(stop));
             if (cut != held.npos) {
                 parser.push(held.substr(0, cut));
                 held.clear();
+                done = true;
+                break;
+            }
+            if (boundary.complete) {
+                parser.push(held);
+                held.clear();
+                if (parser.tool) {
+                    try {
+                        parser.finish_tool();
+                    } catch (const std::exception &) {
+                        parser.invalid = true;
+                    }
+                }
                 done = true;
                 break;
             }
@@ -430,7 +464,7 @@ void complete(int fd, Model &model, const Tokenizer &tok, PrefixCache &cache, Re
     }
 }
 } // namespace
-void serve(Model &m, const Tokenizer &tok, std::string address, int port, int drafts) {
+void serve(Model &m, const Tokenizer &tok, std::string address, int port, int drafts, bool lookup) {
     int sock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     require(sock >= 0, "socket creation failed");
     int yes = 1;
@@ -464,7 +498,7 @@ void serve(Model &m, const Tokenizer &tok, std::string address, int port, int dr
                          O{{"object", "list"},
                            {"data", A{O{{"object", "model"}, {"id", model_id}, {"owned_by", "local"}}}}});
             else if (r.method == "POST" && r.path == "/v1/chat/completions")
-                complete(fd, m, tok, cache, r, drafts, ++seq, streaming);
+                complete(fd, m, tok, cache, r, drafts, lookup, ++seq, streaming);
             else
                 response(fd, 404, "Not Found", O{{"error", "unknown endpoint"}});
         } catch (const std::exception &e) {

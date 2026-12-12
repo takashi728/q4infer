@@ -24,11 +24,16 @@ struct Stream {
     int count = 1;
     size_t stride = 0;
     bool verify = false;
+    void *quant = nullptr, *expert_jobs = nullptr;
+    size_t quant_pitch = 0;
+    bool routes_ready = false;
     operator cudaStream_t() const { return handle; }
 };
+void scatter_logits(Stream, const float *, const int *, int, float *, int);
+void argmax(Stream, const float *, int, int *, int *, const int *mapping = nullptr);
 Matrix upload(const Tensor &, std::vector<std::unique_ptr<Device>> &);
 void project(Stream, Matrix, const float *, float *, int groups = 1, const int *ids = nullptr,
-             bool grouped_input = false);
+             bool grouped_input = false, bool reuse = false);
 void embedding(Stream, Matrix, const int *id, float *, int streams);
 void norm(Stream, const float *, const float *, float *, int width, int groups, float eps,
           bool shared = false);
@@ -41,8 +46,11 @@ bool grouped_swiglu(Stream, Matrix gate, Matrix up, const float *, const int *id
 void swiglu(Stream, const float *, const float *, float *, int, int, int);
 void experts_sum(Stream, float *, const float *, const float *, const float *, const float *, int, int);
 void conv(Stream, const float *, const float *, float *, float *, int, int, int, const int *, float *trail);
+struct DeltaJournal {
+    float *initial = nullptr, *inputs = nullptr;
+};
 void delta(Stream, const float *, const float *, const float *, const float *, const float *, float *,
-           float *, int, int, int, float, float *trail);
+           float *, int, int, int, float, DeltaJournal journal = {}, bool replay = false);
 void sigmoid_product(Stream, float *, const float *, int);
 void ple_gate(Stream, const float *, const float *, const float *, float *, int, int);
 void ple_add(Stream, float *, const float *, const float *, int);
@@ -62,4 +70,25 @@ void attend(Stream, Attention, const int *, AttInputs, AttState, float *scores, 
             float *out);
 void add_scaled(Stream, float *, const float *, float, int);
 void gather_ple(Stream, Matrix, const uint8_t *, const uint64_t *, float *, uint64_t *, float *, int, int);
+
+void mean_features(Stream, const float *, float *, int, int);
+void diffusion_conv(Stream, const float *, const float *, const float *, float *, int, int, int, int);
+void flash_rope(Stream, float *, int, int, int, const int *, float);
+void inject_kv(Stream, const float *, float *, const int *, int);
+void diffusion_attention(Stream, const float *, const float *, const float *, const float *, const float *,
+                         float *, float *, int, int, int, const int *, int, int);
+void top_candidates(Stream, const float *, int, int, int *, int *);
+void select_chain(Stream, const float *, const int *, const int *, const float *, Matrix, Matrix, int,
+                  const int *, int *);
+
+void sample_k(Stream, const float *, const int *, int, const double *, int *);
+void verify_ids(Stream, const int *, int *);
+
+void retain_logits(Stream, const int *, const float *, float *, int);
+
+void advance_chain(Stream, const int *, int *, int *, int, int);
+
+void sample_sorted(Stream, const float *, int, const double *, int *, int *, double *, double *, int *);
+
+void pack_proposal_rows(Stream, Matrix, Matrix, const int2 *, int, int *);
 } // namespace q4

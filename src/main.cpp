@@ -8,9 +8,10 @@ int main(int argc, char **argv) try {
         std::string key = argv[i];
         if (key == "--help") {
             std::cout << "q4infer --model SHARD [--lora FILE] [--host 127.0.0.1] [--port 8080] [--ctx 4096] "
-                         "[--drafts 0..6]\n"
-                      << "q4infer --model SHARD --tokens ID,ID --logits FILE [--chunk 1..7] [--mtp-logits "
-                         "FILE]\nq4infer --model SHARD --tokens ID,ID --generate COUNT [--drafts 0..6] "
+                         "[--spec none|mtp|dflash|dflash2|hybrid] [--draft-tokens 1..15] [--dflash FILE] "
+                         "[--proposal-head full|optimized]\n"
+                      << "q4infer --model SHARD --tokens ID,ID --logits FILE [--chunk 1..16] [--mtp-logits "
+                         "FILE]\nq4infer --model SHARD --tokens ID,ID --generate COUNT [--drafts 0..15] "
                          "[--lookup 0|1]\n";
             return 0;
         }
@@ -24,7 +25,22 @@ int main(int argc, char **argv) try {
     std::unique_ptr<Gguf> lora;
     if (args.contains("--lora"))
         lora = std::make_unique<Gguf>(args["--lora"]);
-    Model model(g, lora.get(), integer("--ctx", 4096));
+    std::string spec = args.contains("--spec") ? args["--spec"] : "hybrid";
+    require(spec == "none" || spec == "mtp" || spec == "hybrid" || spec == "dflash" || spec == "dflash2",
+            "invalid --spec");
+    bool lookup = spec == "hybrid" && integer("--lookup", 1);
+    int drafts = integer("--draft-tokens", integer("--drafts", 3));
+    require(drafts >= int(args.contains("--draft-tokens")) && drafts <= 15, "invalid draft count");
+    if (spec == "none")
+        drafts = 0;
+    std::string head = args.contains("--proposal-head") ? args["--proposal-head"] : "full";
+    require(head == "full" || head == "optimized", "invalid --proposal-head");
+    std::unique_ptr<Gguf> companion;
+    if (args.contains("--dflash"))
+        companion = std::make_unique<Gguf>(args["--dflash"]);
+    require((spec != "dflash" && spec != "dflash2") || companion, "--dflash companion required for " + spec);
+    Model model(g, lora.get(), integer("--ctx", 4096), head == "optimized", companion.get());
+    model.use_flash = companion && spec != "mtp" && spec != "none";
     if (args.contains("--tokens")) {
         std::vector<int> tokens;
         std::string_view csv = args["--tokens"];
@@ -40,15 +56,21 @@ int main(int argc, char **argv) try {
             csv.remove_prefix(pos + 1);
         }
         if (args.contains("--generate")) {
-            int limit = integer("--generate", 0), drafts = integer("--drafts", 3);
+            int limit = integer("--generate", 0);
             require(limit > 0 && tokens.size() + limit <= model.capacity, "invalid generation length");
             prefill(model, tokens, drafts > 0);
             Generation stats;
             std::mt19937_64 rng(integer("--seed", 1));
+            Sampling sampling{args.contains("--temperature") ? std::stod(args["--temperature"]) : 0.,
+                              args.contains("--top-p") ? std::stod(args["--top-p"]) : 1.,
+                              integer("--top-k", 0)};
+            require(sampling.temperature >= 0 && sampling.top_p > 0 && sampling.top_p <= 1 &&
+                        sampling.top_k >= 0,
+                    "invalid sampling settings");
             int written = 0;
             while (written < limit) {
-                auto generated = generate_step(model, {0}, rng, std::min(drafts, limit - written - 1),
-                                               integer("--lookup", 1), stats);
+                auto generated =
+                    generate_step(model, sampling, rng, std::min(drafts, limit - written - 1), lookup, stats);
                 for (int id : generated) {
                     if (written++)
                         std::cout << ',';
@@ -58,8 +80,22 @@ int main(int argc, char **argv) try {
             std::cout << "\n";
             return 0;
         }
+        if (args.contains("--dflash-logits")) {
+            require(model.use_flash && tokens.size() > 1, "DFlash logits require prefix and anchor");
+            prefill(model, std::span(tokens).first(tokens.size() - 1), false);
+            std::vector<int> noise(std::min(drafts + 1, model.flash_block), model.mask_token);
+            noise[0] = tokens.back();
+            auto out = model.forward(noise, Pass::Diffuse);
+            std::ofstream file(args["--dflash-logits"], std::ios::binary);
+            file.exceptions(std::ios::badbit | std::ios::failbit);
+            for (auto &v : out)
+                file.write((char *)v.data(), v.size() * 4);
+            for (int t : model.diffuse(tokens.back(), drafts))
+                std::cout << t << ' ';
+            return 0;
+        }
         int chunk = integer("--chunk", 7);
-        require(chunk > 0 && chunk <= 7, "chunk must be 1..7");
+        require(chunk > 0 && chunk <= 16, "chunk must be 1..16");
         std::ofstream logits(args.at("--logits"), std::ios::binary);
         logits.exceptions(std::ios::failbit | std::ios::badbit);
         std::ofstream draft;
@@ -80,9 +116,10 @@ int main(int argc, char **argv) try {
             }
         }
     } else {
-        int drafts = integer("--drafts", 3), port = integer("--port", 8080);
-        require(drafts >= 0 && drafts <= 6 && port >= 0 && port <= 65535, "invalid server options");
-        serve(model, Tokenizer(g), args.contains("--host") ? args["--host"] : "127.0.0.1", port, drafts);
+        int port = integer("--port", 8080);
+        require(drafts >= 0 && drafts <= 15 && port >= 0 && port <= 155535, "invalid server options");
+        serve(model, Tokenizer(g), args.contains("--host") ? args["--host"] : "127.0.0.1", port, drafts,
+              lookup);
     }
 } catch (const std::exception &e) {
     std::cerr << "q4infer: " << e.what() << "\n";

@@ -1,21 +1,13 @@
-#include "model.h"
+#include "runtime.h"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
+#include <cstring>
 #include <numeric>
 namespace q4 {
-struct Model::Runtime {
-    Stream s;
-    std::map<int, cudaGraphExec_t> graphs;
-    Runtime() { check(cudaStreamCreateWithFlags(&s.handle, cudaStreamDefault)); }
-    ~Runtime() {
-        for (auto [k, g] : graphs)
-            cudaGraphExecDestroy(g);
-        cudaStreamDestroy(s);
-    }
-};
-Model::~Model() = default;
-Model::Model(const Gguf &g, const Gguf *adapter, int cap)
+Model::~Model() { cudaStreamSynchronize(rt->s); }
+Model::Model(const Gguf &g, const Gguf *adapter, int cap, bool optimized_head, const Gguf *companion)
     : capacity(cap), gg(g), rt(std::make_unique<Runtime>()) {
     require(std::get<std::string>(g.metadata.at("general.architecture")) == "qwen4exp", "expected qwen4exp");
     auto param = [&](std::string k) {
@@ -99,6 +91,35 @@ Model::Model(const Gguf &g, const Gguf *adapter, int cap)
         weights_from(*adapter);
         alpha = adapter->number("adapter.lora.alpha") / weights.at("output.weight.lora_a").rows;
     }
+    if (optimized_head && d % 32 == 0) {
+        int rows = std::min(vocab, 18432);
+        shortlist_base = std::min(16384, rows);
+        shortlist_tokens.resize(rows);
+        std::iota(shortlist_tokens.begin(), shortlist_tokens.end(), 0);
+        if (rows < vocab)
+            for (int i = 0; i < 256; i++)
+                shortlist_tokens[rows - 1 - i] = vocab - 1 - i;
+        size_t padded = size_t((rows + 7) / 8) * 8;
+        bool packed = d % 128 == 0;
+        auto size = packed ? padded * d / 2 : size_t(rows) * row_bytes(2, d);
+        auto data = allocations.emplace_back(std::make_unique<Device>(size))->p;
+        auto scales =
+            packed ? allocations.emplace_back(std::make_unique<Device>(padded * d / 16))->p : nullptr;
+        shortlist = {static_cast<uint8_t *>(data),  d, rows, 1, 2, 18, 32, packed ? 8 : 1,
+                     static_cast<uint8_t *>(scales)};
+        short_ids = (int *)allocations.emplace_back(std::make_unique<Device>(rows * 4))->p;
+        row_updates = (int2 *)allocations.emplace_back(std::make_unique<Device>(rows * sizeof(int2)))->p;
+        std::vector<int2> changes;
+        for (int i = 0; i < rows; i++)
+            changes.push_back({i, shortlist_tokens[i]});
+        pack_rows(std::move(changes));
+        check(cudaStreamSynchronize(rt->s));
+        pending_updates.clear();
+    }
+    if (companion) {
+        setup_flash(*companion);
+        use_flash = true;
+    }
     auto ratios = g.array("qwen4exp.attention.compress_ratios");
     require(ratios.size() == trunk_count + 1, "invalid attention schedule");
     std::vector<uint64_t> recurrent;
@@ -127,6 +148,7 @@ Model::Model(const Gguf &g, const Gguf *adapter, int cap)
         }
         layers.push_back(l);
     }
+    last_logits = trunk.alloc(vocab);
     hidden = trunk.alloc(d * h);
     draft_hidden = draft.alloc(d * h);
     auto alloc = [&](size_t n) {
@@ -135,13 +157,55 @@ Model::Model(const Gguf &g, const Gguf *adapter, int cap)
     available = size_t(96) * (d * h + sd * vh + ff * k) + size_t(cap) * 2 + 2 * vocab + 65536;
     available += size_t((std::min(cap, att.top * 2) + 31) / 32) * att.heads * (att.dim + 2) +
                  2 * std::min(cap, att.top * 2);
-    workspace = alloc(7 * available);
-    predictions = alloc(size_t(7) * vocab);
-    wide_outputs = alloc(7 * d * h);
-    previous_hidden = alloc(d * h);
-    ids = (int *)alloc(7);
-    positions = (int *)alloc(7);
-    row_ids = (uint64_t *)alloc(14 * (ple ? ple->sizes.size() : 1));
+    auto &stream = rt->s;
+    stream.quant_pitch = (std::max({2 * d * h, ff * k, sd * vh, att.heads * att.dim, d * 16}) + 31) / 32;
+    stream.quant = alloc(16 * stream.quant_pitch * 9);
+    stream.expert_jobs = alloc(16 * k * 17);
+    if (flash_block)
+        available += size_t(fheads) * (capacity + 16) + size_t(tap_layers.size()) * d;
+    workspace = alloc(16 * available);
+    predictions = alloc(size_t(16) * vocab);
+    previous_hidden = alloc(17 * d * h);
+    saved_draft = alloc(d * h);
+    wide_outputs = previous_hidden + d * h;
+    sampling_params = (double *)alloc(38);
+    forced_ids = (int *)alloc(16);
+    ids = (int *)alloc(16);
+    positions = (int *)alloc(16);
+    winners = (int *)alloc(16);
+    arg_scratch = (int *)alloc(16 * ((vocab + 1023) / 1024));
+    row_ids = (uint64_t *)alloc(32 * (ple ? ple->sizes.size() : 1));
+}
+void Model::pack_rows(std::vector<int2> changes) {
+    if (changes.empty())
+        return;
+    auto &update = pending_updates.emplace_back(std::move(changes));
+    check(cudaMemcpyAsync(row_updates, update.data(), update.size() * sizeof(int2), cudaMemcpyHostToDevice,
+                          rt->s));
+    auto source = weights.at(weights.contains("output.weight") ? "output.weight" : "token_embd.weight");
+    pack_proposal_rows(rt->s, source, shortlist, row_updates, update.size(), short_ids);
+}
+void Model::update_shortlist(std::span<const int> tokens) {
+    if (!short_ids || vocab == shortlist.rows)
+        return;
+    int dynamic = shortlist.rows - shortlist_base - 256;
+    std::map<int, int> changes;
+    std::map<int, int> frequencies;
+    for (int t : tokens)
+        if (t >= shortlist_base && t < vocab - 256) {
+            auto slot = shortlist_base + (t - shortlist_base) % dynamic;
+            int n = ++frequencies[t];
+            auto it = changes.find(slot);
+            if (it == changes.end() || n >= frequencies[it->second])
+                changes[slot] = t;
+        }
+    std::vector<int2> updates;
+    for (auto [slot, token] : changes)
+        if (shortlist_tokens[slot] != token) {
+            updates.push_back({slot, token});
+            shortlist_tokens[slot] = token;
+        }
+    pack_rows(std::move(updates));
 }
 float *Model::buffer(size_t n) {
     require(n <= available - used, "activation workspace exhausted");
@@ -155,14 +219,14 @@ const float *Model::vec(const std::string &name, size_t n) {
     return it->second.first;
 }
 float *Model::linear(const std::string &name, const float *x, int in, int out, int groups,
-                     const int *selected, bool grouped) {
+                     const int *selected, bool grouped, bool reuse) {
     auto it = weights.find(name);
     require(it != weights.end(), "missing matrix " + name);
     auto m = it->second;
     require(m.cols == in && m.rows == out && m.experts == (selected ? experts : 1),
             "invalid matrix geometry " + name);
     float *y = buffer(size_t(out) * groups);
-    project(rt->s, m, x, y, groups, selected, grouped);
+    project(rt->s, m, x, y, groups, selected, grouped, reuse);
     return y;
 }
 std::pair<float *, float *> Model::paired(const std::string &p, const std::string &merged,
@@ -205,7 +269,7 @@ float *Model::moe(const std::string &p, const float *x) {
         auto out = buffer(width * groups);
         if (!grouped_swiglu(s, g, u, x, ids, out, width, groups, merged)) {
             auto a = linear(gate, x, d, nr, groups, ids);
-            auto b = merged ? a + width : linear(up, x, d, nr, groups, ids);
+            auto b = merged ? a + width : linear(up, x, d, nr, groups, ids, false, g.scales && u.scales);
             swiglu(s, a, b, out, width, groups, nr);
         }
         return out;
@@ -213,7 +277,9 @@ float *Model::moe(const std::string &p, const float *x) {
     bool merged = weights.contains(p + "ffn_gate_up_exps.weight");
     auto gate = p + (merged ? "ffn_gate_up_exps.weight" : "ffn_gate_exps.weight");
     auto inner = gated(gate, merged ? gate : p + "ffn_up_exps.weight", ff, k, ix, merged);
+    rt->s.routes_ready = weights.at(gate).scales || (!merged && weights.at(p + "ffn_up_exps.weight").scales);
     auto ex = linear(p + "ffn_down_exps.weight", inner, ff, d, k, ix, true);
+    rt->s.routes_ready = false;
     int shared = weights.at(p + "ffn_up_shexp.weight").rows;
     auto act = gated(p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight", shared, 1, nullptr, false);
     auto sh = linear(p + "ffn_down_shexp.weight", act, shared, d);
@@ -229,6 +295,7 @@ void Model::layer(int i, float *wide, int slot) {
     std::string p = "blk." + std::to_string(i) + ".";
     int n = d * h;
     if (l.has_ple) {
+        rt->mark("PLE");
         auto e = buffer(d);
         ple->gather(s, row_ids + slot * ple->sizes.size(), e);
         auto key = linear(p + "ple_key.weight", e, d, n), v = linear(p + "ple_value.weight", e, d, d);
@@ -244,8 +311,10 @@ void Model::layer(int i, float *wide, int slot) {
              ple->multipliers.size(), pos, l.ple_trail);
         ple_add(s, wide, g, y, n);
     }
+    rt->mark("HC");
     auto [x, inj] = hc(p + "hc_attn_", wide, false);
     float *output;
+    rt->mark(l.recurrent ? "DeltaNet" : "QSA");
     if (l.recurrent) {
         int inner = vh * sd, channels = (2 * kh + vh) * sd;
         auto [qkv, z] = paired(p, "attn_qkv_gate", "attn_qkv", "attn_gate", x, d, channels, inner);
@@ -255,18 +324,23 @@ void Model::layer(int i, float *wide, int slot) {
              pos, l.conv_trail);
         auto y = buffer(inner);
         delta(s, c, b, vec(p + "ssm_a", vh), vec(p + "ssm_dt.bias", vh), a, l.delta, y, sd, kh, vh, att.eps,
-              l.delta_trail);
+              l.journal);
         norm(s, y, vec(p + "ssm_norm.weight", sd), y, sd, vh, att.eps, true);
         sigmoid_product(s, y, z, inner);
         output = linear(p + "ssm_out.weight", y, inner, d);
     } else {
         auto a = att;
         a.pool = l.pool;
+        a.capacity = graph_context;
+        bool sparse = graph_context / a.pool > a.top / a.pool;
+        if (!sparse)
+            a.index_heads = 0;
         auto q = linear(p + "attn_q.weight", x, d, 2 * a.dim * a.heads),
              key = linear(p + "attn_k.weight", x, d, a.dim * a.kv);
         auto v = linear(p + "attn_v.weight", x, d, a.dim * a.kv),
-             iq = linear(p + "indexer.q_proj.weight", x, d, a.index_dim * a.index_heads);
-        auto ik = linear(p + "indexer.k_proj.weight", x, d, a.index_dim);
+             iq = sparse ? linear(p + "indexer.q_proj.weight", x, d, a.index_dim * a.index_heads) : nullptr;
+        auto ik = capacity / a.pool > a.top / a.pool ? linear(p + "indexer.k_proj.weight", x, d, a.index_dim)
+                                                     : nullptr;
         auto y = buffer(a.dim * a.heads);
         AttInputs inputs{q,
                          key,
@@ -284,12 +358,18 @@ void Model::layer(int i, float *wide, int slot) {
         attend(s, a, pos, inputs, l.att, scores, indices, partial, y);
         output = linear(p + "attn_output.weight", y, a.dim * a.heads, d);
     }
+    rt->mark("HC");
     combine(s, wide, output, inj, d, h);
     auto [f, fi] = hc(p + "hc_ffn_", wide, false);
+    rt->mark("MoE");
     combine(s, wide, moe(p, f), fi, d, h);
 }
-void Model::build(int count, Pass pass) {
-    bool mtp = pass == Pass::Draft || pass == Pass::Teacher || pass == Pass::Align,
+void Model::build(int count, Pass pass, bool compact) {
+    if (pass == Pass::Diffuse) {
+        build_diffusion(count, compact);
+        return;
+    }
+    bool mtp = pass == Pass::Chain || pass == Pass::Draft || pass == Pass::Teacher || pass == Pass::Align,
          teacher = pass == Pass::Teacher || pass == Pass::Align;
     auto s = rt->s;
     auto emb = weights.at("token_embd.weight");
@@ -310,14 +390,16 @@ void Model::build(int count, Pass pass) {
             stream.verify = false;
         }
     } reset{rt->s};
-    const int reserved = mtp && !teacher ? 0 : n;
+    if (pass == Pass::Chain) {
+        check(cudaMemcpyAsync(saved_draft, draft_hidden, n * 4, cudaMemcpyDeviceToDevice, s));
+        check(cudaMemcpyAsync(draft_hidden, hidden, n * 4, cudaMemcpyDeviceToDevice, s));
+    }
+    const int reserved = mtp && !teacher ? 0 : n + (!mtp && use_flash ? int(tap_layers.size()) * d : 0);
     if (!mtp)
         check(cudaMemcpyAsync(previous_hidden, hidden, n * 4, cudaMemcpyDeviceToDevice, s));
     if (teacher)
-        for (int lane = 0; lane < count; lane++)
-            check(cudaMemcpyAsync(wide + lane * s.stride,
-                                  lane ? wide_outputs + (lane - 1) * n : previous_hidden, n * 4,
-                                  cudaMemcpyDeviceToDevice, s));
+        check(cudaMemcpy2DAsync(wide, s.stride * 4, previous_hidden, n * 4, n * 4, count,
+                                cudaMemcpyDeviceToDevice, s));
     for (int j = 0; j < (mtp && !teacher ? count : 1); j++) {
         used = reserved;
         std::string next = "blk." + std::to_string(trunk_count) + ".nextn.";
@@ -330,19 +412,27 @@ void Model::build(int count, Pass pass) {
             auto pair = buffer(2 * n);
             copy_embedding_pair(s, e, hn, pair, d, h);
             auto proj = linear(next + "eh_proj.weight", pair, 2 * d, d, h, nullptr, true);
-            for (int lane = 0; lane < s.count; lane++)
-                check(cudaMemcpyAsync(wide + lane * s.stride, proj + lane * s.stride, n * 4,
-                                      cudaMemcpyDeviceToDevice, s));
+            size_t pitch = s.count > 1 ? s.stride * 4 : n * 4;
+            check(cudaMemcpy2DAsync(wide, pitch, proj, pitch, n * 4, s.count, cudaMemcpyDeviceToDevice, s));
         } else
             embedding(s, emb, ids + j, wide, h);
         for (int i = mtp ? trunk_count : 0; i < (mtp ? trunk_count + 1 : trunk_count); i++) {
             used = reserved;
+            if (!mtp && use_flash) {
+                auto tap = std::find(tap_layers.begin(), tap_layers.end(), i);
+                if (tap != tap_layers.end())
+                    mean_features(s, wide, wide + n + (tap - tap_layers.begin()) * d, d, h);
+            }
             layer(i, wide, j);
         }
         if (!mtp) {
-            for (int lane = 0; lane < count; lane++)
-                check(cudaMemcpyAsync(wide_outputs + lane * n, wide + lane * available, n * 4,
-                                      cudaMemcpyDeviceToDevice, s));
+            if (use_flash) {
+                rt->mark("DFlash conditioning");
+                used = reserved;
+                encode_flash(wide + n);
+            }
+            check(cudaMemcpy2DAsync(wide_outputs, n * 4, wide, available * 4, n * 4, count,
+                                    cudaMemcpyDeviceToDevice, s));
             check(
                 cudaMemcpyAsync(hidden, wide + (count - 1) * available, n * 4, cudaMemcpyDeviceToDevice, s));
         }
@@ -352,55 +442,190 @@ void Model::build(int count, Pass pass) {
         if (pass == Pass::Align)
             continue;
         used = reserved;
+        if (pass == Pass::Prefill) {
+            wide += (count - 1) * available;
+            s.count = 1;
+            rt->s = s;
+        }
         auto p = mtp                                         ? next + "hc_head_"
                  : weights.contains("output_hc_down.weight") ? "output_hc_"
                                                              : "hc_head_";
         auto [mixed, unused] = hc(p, wide, true);
-        auto logits = linear(weights.contains("output.weight") ? "output.weight" : "token_embd.weight", mixed,
-                             d, vocab);
-        if (alpha) {
+        rt->mark("LM head");
+        const bool reduced = (pass == Pass::Draft || pass == Pass::Chain) && short_ids;
+        float *logits;
+        if (reduced) {
+            logits = buffer(shortlist.rows);
+            project(s, shortlist, mixed, logits);
+        } else
+            logits = linear(weights.contains("output.weight") ? "output.weight" : "token_embd.weight", mixed,
+                            d, vocab);
+        if (alpha && !reduced) {
             int r = weights.at("output.weight.lora_a").rows;
             auto a = linear("output.weight.lora_a", mixed, d, r);
             auto b = linear("output.weight.lora_b", a, r, vocab);
             add_scaled(s, logits, b, alpha, vocab);
         }
-        for (int lane = 0; lane < s.count; lane++)
-            check(cudaMemcpyAsync(predictions + size_t(j + lane) * vocab, logits + lane * s.stride,
-                                  size_t(vocab) * 4, cudaMemcpyDeviceToDevice, s));
+        if (!mtp && !compare_ids)
+            check(cudaMemcpyAsync(last_logits, logits + (s.count - 1) * s.stride, vocab * 4,
+                                  cudaMemcpyDeviceToDevice, s));
+        if (compact) {
+            if (sample_count) {
+                sample_scores(s, logits);
+            } else
+                argmax(s, logits, reduced ? shortlist.rows : vocab, arg_scratch, winners + j,
+                       reduced ? short_ids : nullptr);
+            if (compare_ids) {
+                verify_ids(s, ids, winners);
+                retain_logits(s, winners, logits, last_logits, vocab);
+            }
+        } else if (reduced)
+            scatter_logits(s, logits, short_ids, shortlist.rows, predictions + size_t(j) * vocab, vocab);
+        else
+            check(cudaMemcpy2DAsync(predictions + size_t(j) * vocab, vocab * 4, logits,
+                                    s.count > 1 ? s.stride * 4 : vocab * 4, vocab * 4, s.count,
+                                    cudaMemcpyDeviceToDevice, s));
+        if (pass == Pass::Chain)
+            advance_chain(s, forced_ids, ids, winners, j, count);
     }
+    if (pass == Pass::Chain)
+        check(cudaMemcpyAsync(draft_hidden, saved_draft, n * 4, cudaMemcpyDeviceToDevice, s));
+}
+const std::vector<float> &Model::current_logits() {
+    require(!trunk.tokens.empty(), "empty target history");
+    if (trunk.logits.empty()) {
+        trunk.logits.resize(vocab);
+        check(cudaMemcpy(trunk.logits.data(), last_logits, vocab * 4, cudaMemcpyDeviceToHost));
+    }
+    return trunk.logits;
 }
 void Model::seed_draft(int slot) {
-    require(slot >= -1 && slot < 7, "invalid hidden slot");
+    require(slot >= -1 && slot < 16, "invalid hidden slot");
     check(cudaMemcpy(draft_hidden, slot < 0 ? hidden : wide_outputs + slot * d * h, size_t(d) * h * 4,
                      cudaMemcpyDeviceToDevice));
 }
 std::vector<std::vector<float>> Model::forward(std::span<const int> input, Pass pass) {
-    bool mtp = pass == Pass::Draft || pass == Pass::Teacher || pass == Pass::Align;
+    return run(input, pass, nullptr);
+}
+std::pair<int, int> Model::decide(std::span<const int> input, bool verify, int top_k,
+                                  std::span<const double> params) {
+    require(top_k >= 0 && vocab < (1 << 24), "invalid compact sampler");
+    struct Reset {
+        Model &m;
+        ~Reset() {
+            m.sample_count = 0;
+            m.compare_ids = false;
+        }
+    } reset{*this};
+    require(!top_k || params.size() == input.size() + 2, "invalid batch sampling parameters");
+    compare_ids = verify;
+    prepare_sampling(top_k, params);
+    int packed = predict(input, verify ? Pass::Verify : Pass::Trunk)[0];
+    return {verify ? packed >> 24 : 1, packed & 0xffffff};
+}
+void Model::prepare_sampling(int top_k, std::span<const double> params) {
+    int k = std::min(top_k, vocab);
+    sample_count = std::min(k, 65);
+    if (sample_count == 65) {
+        if (!sort_a) {
+            auto mem = [&](size_t n) { return allocations.emplace_back(std::make_unique<Device>(n))->p; };
+            sort_a = (int *)mem(size_t(vocab) * 16 * 4);
+            sort_b = (int *)mem(size_t(vocab) * 16 * 4);
+            cdf = (double *)mem(size_t(vocab) * 16 * 8);
+            mass = (double *)mem(size_t((vocab + 255) / 256) * 16 * 8);
+        }
+    }
+    if (sample_count) {
+        if (sample_count < 65 && !sampling_runs) {
+            size_t n = size_t(16) * 64 * ((vocab + 255) / 256);
+            sampling_runs = (int *)allocations.emplace_back(std::make_unique<Device>(n * 4))->p;
+            sampling_ids = (int *)allocations.emplace_back(std::make_unique<Device>(16 * 64 * 4))->p;
+        }
+        require(params.size() >= 3 && params.size() <= 18, "missing sampling parameters");
+        std::copy(params.begin(), params.end(), rt->sampler.begin());
+        rt->sampler[18] = k;
+        check(cudaMemcpyAsync(sampling_params, rt->sampler.data(), sizeof(rt->sampler),
+                              cudaMemcpyHostToDevice, rt->s));
+    }
+}
+void Model::sample_scores(Stream s, const float *x) {
+    if (sample_count == 65)
+        sample_sorted(s, x, vocab, sampling_params, sort_a, sort_b, cdf, mass, winners);
+    else {
+        top_candidates(s, x, vocab, sample_count, sampling_runs, sampling_ids);
+        sample_k(s, x, sampling_ids, sample_count, sampling_params, winners);
+    }
+}
+int Model::draw(int top_k, std::span<const double> params) {
+    require(!trunk.tokens.empty() && top_k > 0 && params.size() == 3, "invalid initial sampling state");
+    prepare_sampling(top_k, params);
+    auto s = rt->s;
+    sample_scores(s, last_logits);
+    int id;
+    check(cudaMemcpyAsync(&id, winners, 4, cudaMemcpyDeviceToHost, s));
+    check(cudaStreamSynchronize(s));
+    sample_count = 0;
+    return id;
+}
+std::vector<int> Model::chain(int anchor, int count, std::span<const int> forced) {
+    require(count >= 1 && count <= 15 && forced.size() <= count, "invalid chain length");
+    std::vector<int> given(count, -1);
+    std::copy(forced.begin(), forced.end(), given.begin());
+    check(cudaMemcpyAsync(forced_ids, given.data(), count * 4, cudaMemcpyHostToDevice, rt->s));
+    return predict(std::vector<int>(count, anchor), Pass::Chain);
+}
+std::vector<int> Model::predict(std::span<const int> input, Pass pass) {
+    std::vector<int> ids;
+    run(input, pass, &ids);
+    return ids;
+}
+std::vector<std::vector<float>> Model::run(std::span<const int> input, Pass pass, std::vector<int> *next) {
+    bool mtp = pass == Pass::Chain || pass == Pass::Draft || pass == Pass::Teacher || pass == Pass::Align;
+    if (pass == Pass::Diffuse)
+        require(!trunk.tokens.empty(), "DFlash requires target context");
     if (pass == Pass::Verify) {
         auto trail = [&](size_t n) {
-            return allocations.emplace_back(std::make_unique<Device>(std::max<size_t>(1, n) * 6 * 4))
+            return allocations.emplace_back(std::make_unique<Device>(std::max<size_t>(1, n) * 15 * 4))
                 ->floats();
         };
         for (auto &l : layers)
-            if (l.recurrent && !l.delta_trail) {
+            if (l.recurrent && !l.journal.initial) {
                 l.conv_trail = trail(size_t(kernel - 1) * sd * (2 * kh + vh));
-                l.delta_trail = trail(size_t(sd) * sd * vh);
-                if (l.has_ple)
-                    l.ple_trail = trail(size_t(ple_kernel - 1) * ple->multipliers.size() * d * h);
+                l.journal.initial =
+                    allocations.emplace_back(std::make_unique<Device>(size_t(sd) * sd * vh * 4))->floats();
+                l.journal.inputs = allocations
+                                       .emplace_back(std::make_unique<Device>(size_t(16) * 4 *
+                                                                              ((2 * kh + vh) * sd + 2 * vh)))
+                                       ->floats();
             }
+        for (auto &l : layers)
+            if (l.has_ple && !l.ple_trail)
+                l.ple_trail = trail(size_t(ple_kernel - 1) * ple->multipliers.size() * d * h);
     }
     auto &st = mtp ? draft : trunk;
     int count = input.size();
-    require(count > 0 && count <= 7 && st.tokens.size() + count <= capacity,
+    require(count > 0 && count <= 16 && st.tokens.size() + count <= capacity,
             "context capacity exceeded or invalid batch");
     for (int t : input)
         require(t >= 0 && t < vocab, "token id outside vocabulary");
-    int key = int(pass) * 8 + count;
+    int key = ((((int(pass) * 2 + bool(next)) * 2 + use_flash) * 2 + profile) * 17) + count;
+    key = (key * 2 + compare_ids) * 66 + sample_count;
+    // Only full pools participate in selection. Keep raw keys when later
+    // graph replays can enter the sparse regime.
+    auto bucket = std::bit_width(std::max(64u, unsigned(st.tokens.size() + count)) - 1);
+    graph_context = std::min(capacity, int(1u << bucket));
+    key = key * 32 + bucket;
     if (!rt->graphs.contains(key)) {
         check(cudaStreamBeginCapture(rt->s, cudaStreamCaptureModeThreadLocal));
         cudaGraph_t graph = nullptr;
         try {
-            build(count, pass);
+            rt->tracing = profile;
+            rt->capture_key = key;
+            rt->group = pass == Pass::Diffuse ? "DFlash draft" : pass == Pass::Chain ? "MTP draft" : "";
+            rt->mark(rt->group.empty() ? "embedding" : rt->group);
+            build(count, pass, next);
+            rt->mark("end");
+            rt->tracing = false;
         } catch (...) {
             cudaStreamEndCapture(rt->s, &graph);
             if (graph)
@@ -432,12 +657,23 @@ std::vector<std::vector<float>> Model::forward(std::span<const int> input, Pass 
     if (!rows.empty())
         check(cudaMemcpyAsync(row_ids, rows.data(), rows.size() * 8, cudaMemcpyHostToDevice, s));
     check(cudaGraphLaunch(rt->graphs.at(key), s));
-    std::vector<std::vector<float>> out(pass == Pass::Align ? 0 : count, std::vector<float>(vocab));
+    std::vector<std::vector<float>> out;
+    if (next) {
+        next->resize(compare_ids || pass == Pass::Prefill ? 1 : count);
+        check(cudaMemcpyAsync(next->data(), winners, next->size() * 4, cudaMemcpyDeviceToHost, s));
+    } else if (pass != Pass::Align)
+        out.resize(pass == Pass::Prefill ? 1 : count, std::vector<float>(vocab));
     for (int j = 0; j < out.size(); j++)
         check(cudaMemcpyAsync(out[j].data(), predictions + size_t(j) * vocab, vocab * 4,
                               cudaMemcpyDeviceToHost, s));
     check(cudaStreamSynchronize(s));
+    pending_updates.clear();
+    if (profile)
+        rt->collect(key, timings_ms);
+    if (pass == Pass::Diffuse || pass == Pass::Chain)
+        return out;
     st.tokens.insert(st.tokens.end(), input.begin(), input.end());
+    st.next_id = next && !sample_count ? next->back() & 0xffffff : -1;
     if (out.empty())
         st.logits.clear();
     else
@@ -445,21 +681,34 @@ std::vector<std::vector<float>> Model::forward(std::span<const int> input, Pass 
     return out;
 }
 void Model::accept_prefix(int count, int keep, const std::vector<float> &logits) {
-    require(keep > 0 && keep < count && count <= 7 && count <= trunk.tokens.size(),
+    require(keep > 0 && keep < count && count <= 16 && count <= trunk.tokens.size(),
             "invalid verification prefix");
     auto restore = [&](float *state, const float *trail, size_t words) {
         if (words)
-            check(cudaMemcpy(state, trail + (keep - 1) * words, words * 4, cudaMemcpyDeviceToDevice));
+            check(cudaMemcpyAsync(state, trail + (keep - 1) * words, words * 4, cudaMemcpyDeviceToDevice,
+                                  rt->s));
     };
+    for (size_t i = 0; i < layers.size(); i++) {
+        auto &l = layers[i];
+        if (!l.recurrent)
+            continue;
+        restore(l.conv, l.conv_trail, size_t(kernel - 1) * sd * (2 * kh + vh));
+        int width = sd * (2 * kh + vh);
+        Stream replay{rt->s.handle, keep, size_t(width + 2 * vh)};
+        auto p = "blk." + std::to_string(i) + ".";
+        auto rows = l.journal.inputs;
+        delta(replay, rows, rows + width, vec(p + "ssm_a", vh), vec(p + "ssm_dt.bias", vh), rows + width + vh,
+              l.delta, nullptr, sd, kh, vh, att.eps, l.journal, true);
+    }
     for (auto &l : layers)
-        if (l.recurrent) {
-            restore(l.conv, l.conv_trail, size_t(kernel - 1) * sd * (2 * kh + vh));
-            restore(l.delta, l.delta_trail, size_t(sd) * sd * vh);
-            if (l.has_ple)
-                restore(l.ple, l.ple_trail, size_t(ple_kernel - 1) * ple->multipliers.size() * d * h);
-        }
-    check(cudaMemcpy(hidden, wide_outputs + (keep - 1) * d * h, d * h * 4, cudaMemcpyDeviceToDevice));
+        if (l.has_ple)
+            restore(l.ple, l.ple_trail, size_t(ple_kernel - 1) * ple->multipliers.size() * d * h);
+    check(cudaMemcpyAsync(hidden, wide_outputs + (keep - 1) * d * h, d * h * 4, cudaMemcpyDeviceToDevice,
+                          rt->s));
     trunk.tokens.resize(trunk.tokens.size() - count + keep);
     trunk.logits = logits;
+    trunk.next_id = -1;
+    if (!logits.empty())
+        check(cudaMemcpy(last_logits, logits.data(), vocab * 4, cudaMemcpyHostToDevice));
 }
 } // namespace q4

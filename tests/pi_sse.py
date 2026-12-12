@@ -85,6 +85,41 @@ def main():
             v["choices"][0]["message"]["reasoning_content"] == "p"
             and v["choices"][0]["finish_reason"] == "stop"
         )
+    # Reuse the same prefix while changing sampling policy. Top-1 must
+    # reproduce the greedy tool arguments through the compact GPU sampler.
+    del body["stop"]
+    body.update(temperature=0.7, top_k=1, top_p=0.9)
+    with request() as r:
+        sampled = json.load(r)
+    assert json.loads(
+        sampled["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+    ) == {"path": "a"}
+    body.update(
+        stream=True,
+        reasoning_effort="off",
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "read",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"],
+                    },
+                },
+            }
+        ],
+        tool_choice={"type": "function", "function": {"name": "read"}},
+        max_tokens=1 + len('\n{"name": "read", "arguments": {"path": "'),
+    )
+    fixed = chunks()
+    assert fixed[-1]["choices"][0]["finish_reason"] == "length"
+    emitted = [
+        c for event in fixed for c in event["choices"][0]["delta"].get("tool_calls", [])
+    ]
+    assert emitted[0]["function"]["name"] == "read"
+    assert "".join(c["function"]["arguments"] for c in emitted) == '{"path": "'
     if adapter := os.environ.get("Q4INFER_PI_ADAPTER"):
         subprocess.run(
             [

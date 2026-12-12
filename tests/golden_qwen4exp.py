@@ -31,7 +31,7 @@ def softmax(a):
     return e / e.sum(axis=-1, keepdims=True)
 
 
-def oracle(w, tokens, adapter=True, chain_from=None, top=2):
+def oracle(w, tokens, adapter=True, chain_from=None, top=2, features=None):
     out, draft = [], []
     hist = {}
     S = np.zeros((4, 4, 4))
@@ -189,7 +189,10 @@ def oracle(w, tokens, adapter=True, chain_from=None, top=2):
 
     for t, token in enumerate(tokens):
         e = w["token_embd.weight"][token]
-        wide = block(1, block(0, np.tile(e, (4, 1)), t), t)
+        first = block(0, np.tile(e, (4, 1)), t)
+        if features is not None:
+            features.append(np.concatenate((e, first.mean(axis=0))))
+        wide = block(1, first, t)
         out.append(logits("output_hc_", wide))
         p = "blk.2.nextn."
         e = norm(e, w[p + "enorm.weight"])
@@ -202,7 +205,7 @@ def oracle(w, tokens, adapter=True, chain_from=None, top=2):
 
 
 def main():
-    ids = [3, 8, 9, 17, 35, 9, 1, 2, 4, 11, 17, 2, 5, 7]
+    ids = [3, 8, 9, 17, 35, 9, 1, 2, 4, 11, 17, 2, 5, 7, 19, 23, 5, 3]
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         for separate in [False, True]:
@@ -210,7 +213,7 @@ def main():
             for repair in [False, True]:
                 golden = oracle(w, ids, repair)
                 baseline = None
-                for chunk in [1, 2, 3, 4, 5, 6, 7]:
+                for chunk in [1, 2, 3, 4, 5, 6, 7, 8, 12, 16]:
                     args = [
                         sys.argv[1],
                         "--model",
@@ -267,10 +270,41 @@ def main():
                     text=True,
                 )
                 assert list(map(int, run.strip().split(","))) == trace[len(prompt) :]
+        # For point proposals the verifier consumes exactly one target draw for
+        # each committed position, including the correction after a rejection.
+        args = [
+            sys.argv[1],
+            "--model",
+            str(paths[0]),
+            "--lora",
+            str(adapter),
+            "--ctx",
+            "128",
+            "--tokens",
+            "3,8,9,17,35,9",
+            "--generate",
+            "36",
+            "--temperature",
+            ".8",
+            "--top-p",
+            ".92",
+            "--top-k",
+            "5",
+            "--seed",
+            "722",
+            "--proposal-head",
+            "optimized",
+        ]
+        expected = subprocess.check_output(args + ["--spec", "none"])
+        for mode in ["mtp", "hybrid"]:
+            assert (
+                subprocess.check_output(args + ["--spec", mode, "--draft-tokens", "15"])
+                == expected
+            )
         # Cross the attention tile boundary and force eviction of completed pools.
-        w, shards, adapter = fixture(root, top=40)
-        seq = list(range(51))
-        expected = oracle(w, seq, top=40)[0]
+        w, shards, adapter = fixture(root, top=68)
+        seq = list(range(81))
+        expected = oracle(w, seq, top=68)[0]
         subprocess.run(
             [
                 sys.argv[1],

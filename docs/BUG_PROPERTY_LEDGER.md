@@ -54,3 +54,85 @@ lora=models/Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf
 ```
 
 The server listens on `127.0.0.1:8080` by default and processes one completion at a time. The [Pi provider snippet](../examples/pi-models-snippet.json) uses the same endpoint and context capacity.
+
+## Phase 2 bring-up
+
+| Area | Failure or counterexample | Cause and fix | Regression to preserve |
+|---|---|---|---|
+| Verification width | An eight-token block exceeded the original workspace and graph-key range. | Size ID arrays, prediction buffers and journals for 16 positions. Include the pass, readout, sampler, conditioning and context bucket in the graph key. | Compare T=1, 8, 12 and 16 against independent target and teacher logits. |
+| Teacher input | A batched teacher needs the hidden state immediately *before* each input, including lane zero. | Place the previous hidden row immediately before the contiguous trunk output rows. Use a pitched copy into the batched workspace. | Cross a prefill chunk boundary with both tensor naming schemes and LoRA. |
+| Stateful kernels | Independent token blocks could read an unwritten pooled index key or overwrite a colliding PLE cache line. | Pool old positions from stored raw keys and new positions from the batch input. Give the final request for a PLE slot exclusive access to its cache line. | Cross a pooling boundary, repeat rows and collide distinct rows in one batch. |
+| Journal ownership | PLE ring rollback had been tied to DeltaNet layer allocation. A PLE on an attention layer also owns mutable history. | Allocate and restore PLE journals according to the PLE schedule. | Attach PLE to an attention layer and reject in the middle of a block. |
+| Recurrent verification traffic | Saving a dense DeltaNet matrix for each candidate consumed roughly 900 MiB of scratch on the published geometry. | Keep the running matrix in registers across the batch. Journal the initial state and compact recurrence inputs. Replay the accepted prefix on rejection. | Branch, reject at different offsets, and compare continuation logits with a single-token replay. |
+| Sparse attention | Short-context graphs launched index scoring and attention tiles for thousands of unreachable positions. | Bucket the launch extent, bypass selection when every block fits, and retain indexer keys whenever a later position can enter sparse mode. | Start below the selection threshold and cross it within a 96-position context. |
+| Batched projection | Dynamically indexed accumulators produced 32- and 64-byte CUDA stack frames per thread. Small output ranks also left most SMs idle. | Unroll bounded register tiles, choose reduction width by shape, and use integer MMA for dense row tiles. | Compare every output row at T=1 and T=16. Check Q8_1 affine minimum corrections against an independent CPU dot product. |
+| Expert reuse | Independent token launches reloaded expert matrices. Separate gate and up passes duplicated routing and intermediate traffic. | The first occurrence owns a gathered job. Reuse its route map for the down projection and fuse both quantized gate projections with SwiGLU. | Compare repeated and distinct routes with separate dequantized dots, including Q5 high bits and IQ lookup levels. |
+| Draft shortlist | A dynamic token could retain its initial row and also enter a different hash slot. | Hash relative to the start of the dynamic range and update the packed row and ID map on the same stream. | Verify that shortlist decoding always maps to target vocabulary IDs and target greedy output stays invariant. |
+| Compact predictions | Saving only a greedy winner made a restored prefix insufficient for a subsequent stochastic request. | Snapshot the canonical target logits on device with the rest of the state. On rejection retain the row for the committed prefix. | Reuse a session at another temperature. Compare top-1 sampling with greedy tool arguments. |
+| Stochastic rollback | Drawing uniforms for discarded lookahead advanced the random stream beyond the committed position. | Rewind discarded draws, carry the correction into the next anchor, and keep the target distribution on the device. | Compare fixed-seed top-k and nucleus sequences with unspeculated decoding. Include ties, partial sort tiles and K=15. |
+| DFlash conditioning | Reading post-layer activations or including rejected K/V changes the draft context. | Take stream means before PLE and HC, keep companion K/V in append-only trunk regions, and mask to the committed length. | Compare dense NumPy DFlash and DFlash2 logits, selector decisions and a separate 28-node LiLiCorr forward. |
+| Named tools | A real-weight request for JSON produced XML under automatic choice. Forcing only an opening JSON brace with the original XML instructions could produce an empty arguments object. | Keep automatic choice on the native template. Named choice uses JSON instructions and fast-forwards the selected name and the first required property into model state. | Exercise a length limit inside the fixed prefix, then verify real streamed arguments and cache hits on a complete request. |
+| Named tool termination | The real edit response closed the JSON object and appended a Markdown fence without an XML closing tag. A valid call was lost and the next turn received incorrect history. | End a named call at the balanced outer JSON brace. Ignore delimiter-like text in quoted arguments and count the terminal token once. | Split a quoted escape across tokens, then close the object with trailing text in the same token. Replay the four-turn trace using the parsed tool result. |
+| Benchmark and SSE test | The new trace initially tried to mutate a read-only JSON accessor. A top-1 test compared against the prior stop-truncated response. | Update the request object through its mutable object representation. Check parsed arguments against the protocol fixture. | Build the benchmark in the default preset and run the independent HTTP client against the production binary. |
+
+### Reproduction
+
+The real benchmark uses both published target shards, the repair LoRA and the Q8_0 companion. The companion's SHA-256 is `1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a`. [Pinned companion GGUF](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/blob/90c21e219ee542ceaf02bb5e55adaf34688e7c56/dflash2-Qwen4-35B-A3B-Q8_0.gguf)
+
+```sh
+scripts/fetch_model.sh models
+hf download foobarbif/Qwen4-35B-A3B-DFlash2-GGUF dflash2-Qwen4-35B-A3B-Q8_0.gguf \
+  --revision 90c21e219ee542ceaf02bb5e55adaf34688e7c56 --local-dir models
+cmake --preset release
+cmake --build --preset release
+ctest --test-dir build --output-on-failure
+./build/q4infer_bench \
+  --model models/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf \
+  --lora models/Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf \
+  --dflash models/dflash2-Qwen4-35B-A3B-Q8_0.gguf \
+  --proposal-head optimized --draft-tokens 15 --tokens 256 --profile 1
+./build/q4infer_bench --draft-tokens 15 --tokens 48
+```
+
+The benchmark times a single stream after warm-up and reports the median of three runs. Each timed run compares committed token IDs with the unspeculated target. The Pi trace exercises the tokenizer, speculation and session snapshots in process. CTest separately exercises HTTP/SSE with the built Pi adapter. A real-weight loopback smoke test streamed a named `read` call with `{"path":"src/model.cpp"}` twice. Each response emitted nine tool-call deltas and finished with `tool_calls`. The replay reported all 162 prompt tokens cached.
+
+### RTX 5090 measurements on 2026-12-12
+
+The real 41-token Python edit used the published AD-IQ4_XS trunk and repair adapter. Each column gives committed output tokens per second with the optimized proposal head. The external companion can propose seven tokens per invocation. At K=15 the hybrid can extend a matching source span to fifteen.
+
+| Decode path | K=3 | K=7 | K=15 |
+| --- | ---: | ---: | ---: |
+| Target T=1 | 175.3 | 175.3 | 175.3 |
+| MTP | 270.5 | 236.8 | 164.6 |
+| Suffix + MTP | 304.8 | 395.2 | 382.1 |
+| Trained DFlash2 | 317.9 | 322.5 | 321.7 |
+| Suffix + trained DFlash2 | 331.2 | 375.9 | 408.1 |
+
+The Pi trace used the same weights with K=15. Decode timing includes request-local context indexing. Prompt restoration, prefill and checkpoint times are reported separately by the benchmark. Only the named-tool workload forces literal tokens. The assistant generated the values for the path, old text and new text, and the benchmark validated all three.
+
+| Pi workload | Output tokens | Forced literal tokens | Verify steps | Prompt tokens restored | Committed tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| TypeScript file edit | 71 | 0 | 27 | 0 / 277 | 190.6 |
+| Multi-hunk refactor | 69 | 0 | 12 | 277 / 392 | 367.8 |
+| Named JSON edit call | 35 | 15 | 13 | 139 / 501 | 173.1 |
+| Shell helper edit, fourth turn | 131 | 0 | 11 | 392 / 757 | 740.7 |
+| Four-turn total | 306 | 15 | 63 | | **325.9** |
+| Shell helper edit, fresh session with raw file response | 131 | 0 | 11 | 0 / 230 | **784.4** |
+
+The fresh-session shell edit accepted 121 draft tokens. Its output reproduced the requested file with the changed default apart from the final newline. Both shell-edit workloads exceeded 700 committed tok/s. The multi-turn aggregate and the standalone Python edit fell short.
+
+At context capacity 2,048 the engine allocated 23,118 MiB of VRAM. Device-wide usage at the end was 24,098 MiB with 8,073 MiB free. Host-pinned PLE used 12,800,286,720 bytes. The Pi trace held 508.3 MiB of prefix snapshots. On the 95-token Python prompt, cold prefill through first prediction took 129.3 ms including graph instantiation. Restoring that prompt from pinned DDR5 through first prediction took 7.79 ms. Indexed CPU lookup took 0.219 μs at p99 in the isolated lookup benchmark.
+
+| CUDA event time per committed token on the real Python edit | Target T=1 (ms) | Suffix + DFlash2 K=15 (ms) |
+| --- | ---: | ---: |
+| MoE | 1.930 | 1.218 |
+| Hyper-connections | 1.707 | 0.461 |
+| DeltaNet | 1.478 | 0.390 |
+| QSA | 0.603 | 0.132 |
+| LM head | 0.367 | 0.122 |
+| PLE | 0.058 | 0.015 |
+| Companion conditioning and draft | | 0.123 |
+
+The hybrid accepted 35 draft tokens in seven verify steps on the Python edit. MoE remained the largest measured cost after fusing expert gate/up projections. Replaying a known continuation took 909.6 target positions/s at T=16. That measurement excludes proposal and rejection time.
+
+On full-geometry synthetic weights at K=15, T=1 produced 177.4 tok/s, MTP 60.6, suffix + MTP 663.1, DFlash2 85.2 and suffix + DFlash2 535.2. The random companion alone had zero accepted candidates over the 48-token run.

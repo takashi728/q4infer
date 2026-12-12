@@ -30,7 +30,8 @@ int main(int argc, char **argv) try {
         close(startup[0]);
         dup2(startup[1], STDOUT_FILENO);
         close(startup[1]);
-        execl(argv[1], argv[1], "--model", argv[2], "--port", "0", "--ctx", "1024", "--drafts", "3", nullptr);
+        execl(argv[1], argv[1], "--model", argv[2], "--port", "0", "--ctx", "1024", "--spec", "hybrid",
+              "--draft-tokens", "15", "--proposal-head", "optimized", nullptr);
         _exit(127);
     }
     if (child < 0)

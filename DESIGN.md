@@ -61,16 +61,17 @@ Based on the `qwen4exp` GGUF schema and model geometry:
 
 ---
 
-## 4. Path to ≥ 700 tok/s Output Throughput on RTX 5090
-1. **Unspeculated Decode Baseline**:
-   - ~3.8B active params/step at 4-bit (~1.9–2.2 GB weight traffic/token) on 1.79 TB/s GDDR7 gives a hardware bandwidth ceiling around ~750–900 tok/s theoretical and ~280–420 tok/s realistic unspeculated with fused kernels + CUDA Graphs.
-   - **Coalesced Blackwell `sm_120a` Weight Repacking**: transpose & interleave `IQ4_XS`/`Q4_K`/`Q6_K`/`Q8_0` blocks on load so 32 warp lanes read contiguous 128-byte cachelines without bank conflicts or bit-unpack divergence.
-   - **Fused Kernels**: fused Hyper-Connection pre/post ops, fused QKV+gate/beta-alpha projections, fused Gated DeltaNet decode & K-token chunked verify, fused Top-8 MoE router + grouped SwiGLU + shared expert.
-   - **CUDA Graph Capture**: capture full 40-layer forward pass for `T=1` decode and `T=K+1` verify (`K=1..6`) to eliminate host launch overhead.
-2. **Hybrid Speculative Decoding (MTP + Agentic Suffix Lookup) → ≥ 700 tok/s**:
-   - **Chained MTP (`blk.40`, `K=3..5`)**: drafts `K` candidate tokens per step using the single MTP block.
-   - **Zero-Cost Agentic Suffix / N-gram Prompt Lookup**: in Pi coding loops, model outputs frequently repeat identifiers, file paths, JSON tool schemas, and edited code hunks from the prompt/tool results; instant host hash-suffix matching proposes 3–6 token drafts at near-zero cost, seamlessly blended with MTP when suffix confidence is low.
-   - **Lossless Verification + Transactional Rollback**: verifies `K+1` tokens in one parallel pass (`T=K+1`), applies exact speculative acceptance/rejection sampling (`P_spec == P_target`), and rolls back DeltaNet `S`/conv, PLE conv, and QSA KV/indexer offsets cleanly to the exact accepted prefix.
+## 4. Decode and block verification on Blackwell
+
+The target graph accepts 1–16 tokens. On `sm_120a`, Q8_0, Q4_K, Q5_K and IQ4_XS projections quantize each group of 32 activations to Q8_1. Repacked weights put aligned coefficient loads and scale metadata in separate planes. Narrow projections and grouped SwiGLU use `uint4` loads and `__dp4a`. Dense 16-row tiles reuse integer MMA fragments across up to 16 tokens. One routing job owns each distinct expert in a verification batch and scatters its results to the original token and top-8 slots. The target uses the same projection arithmetic at T=1 and T>1.
+
+`--spec mtp` chains block 40 inside a CUDA graph. `--spec dflash` and `--spec dflash2` load the architecture declared by `--dflash FILE`. Before each configured target layer, the trunk records the mean of its four residual streams. The companion projects and normalizes their concatenation, then appends per-layer K/V to the session. One draft pass attends from an anchor and mask tokens to both the target context and the noise block. Companion tensors select dynamic grouped convolution, a predecessor/successor selector or the LiLiCorr candidate network. The published Qwen4 DFlash2 checkpoint has eight positions including the anchor.
+
+`--proposal-head optimized` builds an 18,432-row Q4_0 draft head on the GPU, about 20.3 MiB at width 2,048. It combines low merge-rank vocabulary, special tokens and a frequency-selected prompt/output subset. The target always uses the original full-vocabulary weights and any loaded repair adapter. `--proposal-head full` selects the full draft projection. Full logits are available through the CLI. Speculative parity uses the Phase 2 target at T=1 as its baseline. Q8_1 activation rounding can change logits relative to Phase 1.
+
+`--spec hybrid --draft-tokens 15` combines a rolling suffix index, edited code spans, tokenized tool literals and the MTP or external diffusion draft. A neural branch can continue into a matching source span. For a named tool the server can commit the fixed name and schema prefix directly. Streamed JSON terminates at its balanced outer brace, even when a token also contains trailing text. The verifier checks every unconstrained proposal. For stochastic decoding a deterministic proposal has unit mass on its candidate. A target draw accepts on equality and supplies the exact residual draw on mismatch. Rejected lookahead also rewinds the random stream. The GPU returns the committed length and correction or bonus token in one 32-bit word. DeltaNet rollback restores its initial matrix and replays only the accepted recurrent inputs. QSA and companion K/V use the committed prefix length.
+
+`q4infer_bench` measures committed output through EOS or the requested cap, checks timed repetitions against greedy baseline IDs, and reports pinned DDR5 and device memory. The independent known-token replay measures target verification capacity. Reproduction commands and observed rates are in the [bring-up ledger](docs/BUG_PROPERTY_LEDGER.md).
 
 ---
 

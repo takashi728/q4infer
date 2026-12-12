@@ -96,7 +96,7 @@ int main() try {
     float values[] = {0.0001f, 0.0001f, 1, 0, 0, 0, 0, 0};
     check(cudaMemcpy(small.p, values, sizeof(values), cudaMemcpyHostToDevice));
     float *f = small.floats();
-    delta({}, f, f + 3, f + 3, f + 3, f + 3, f + 4, f + 5, 1, 1, 1, 1.e-6f, nullptr);
+    delta({}, f, f + 3, f + 3, f + 3, f + 3, f + 4, f + 5, 1, 1, 1, 1.e-6f);
     float y;
     check(cudaMemcpy(&y, f + 5, sizeof(float), cudaMemcpyDeviceToHost));
     require(std::abs(y - 0.5e-8f / 1.01e-6f) < 1.e-7f, "small-head DeltaNet normalization");

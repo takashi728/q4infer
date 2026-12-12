@@ -13,15 +13,39 @@ struct Region {
     }
     size_t live(size_t pos) const { return stride ? std::min(words, (pos / period) * stride) : words; }
 };
+struct PinnedWords {
+    struct Release {
+        void operator()(float *p) const {
+            if (p)
+                cudaFreeHost(p);
+        }
+    };
+    std::unique_ptr<float, Release> storage;
+    size_t words = 0;
+    void resize(size_t n) {
+        float *p = nullptr;
+        if (n)
+            check(cudaMallocHost(&p, n * sizeof(float)));
+        storage.reset(p);
+        words = n;
+    }
+    size_t size() const { return words; }
+    float *data() { return storage.get(); }
+    const float *data() const { return storage.get(); }
+};
 struct Snapshot {
+    int next_id;
     std::vector<int> tokens;
-    std::vector<float> data, logits;
+    PinnedWords data;
+    std::vector<float> logits;
 };
 struct State {
+    int next_id = -1;
     std::vector<int> tokens;
     std::vector<float> logits;
     std::vector<std::unique_ptr<Region>> regions;
     float *alloc(size_t words, size_t stride = 0, unsigned period = 1);
+    size_t snapshot_bytes() const;
     Snapshot save() const;
     void restore(const Snapshot &);
     void reset();
@@ -30,6 +54,7 @@ struct State {
 
   private:
     std::unique_ptr<Device> backup;
+    int saved_next = -1;
     size_t saved_length = 0;
     std::vector<float> saved_logits;
 };

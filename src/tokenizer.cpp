@@ -1,4 +1,5 @@
 #include "tokenizer.h"
+#include <regex>
 #include <algorithm>
 #include <cwctype>
 #include <locale.h>
@@ -219,7 +220,134 @@ std::string reasoning_effort(const Json &req) {
             "invalid reasoning effort");
     return effort;
 }
-std::vector<int> Tokenizer::chat(const Json &req) const {
+std::vector<int> Tokenizer::edit_sources(const Json &req, size_t budget) const {
+    std::vector<std::pair<std::string, std::string>> edits;
+    std::vector<std::string> bodies;
+    static const std::regex rename(R"(\brename\s+([A-Za-z_][A-Za-z_0-9]*)\s+to\s+([A-Za-z_][A-Za-z_0-9]*))",
+                                   std::regex::icase);
+    static const std::regex replace(
+        R"rx(['"`]([^'"`\n]{1,128})['"`]\s+(?:to|with)\s+['"`]([^'"`\n]{1,128})['"`])rx", std::regex::icase);
+    for (auto &msg : req.at("messages").array()) {
+        std::string body = content(msg);
+        if (msg.text("role") == "user") {
+            auto instruction = body.substr(0, body.find('\n'));
+            for (auto pat : {&rename, &replace}) {
+                std::smatch m;
+                if (std::regex_search(instruction, m, *pat))
+                    edits.emplace_back(m[1], m[2]);
+            }
+        }
+        if (msg.has("tool_calls"))
+            for (auto &call : msg.at("tool_calls").array()) {
+                auto &f = call.at("function");
+                if (!f.has("arguments"))
+                    continue;
+                auto args = f.at("arguments");
+                if (args.value.index() == 3) {
+                    try {
+                        args = Json::parse(args.str());
+                    } catch (const std::exception &) {
+                        continue;
+                    }
+                }
+                if (args.has("oldText") && args.has("newText"))
+                    edits.emplace_back(args.text("oldText"), args.text("newText"));
+            }
+        if (body.find('\n') != body.npos)
+            bodies.push_back(std::move(body));
+    }
+    std::vector<int> tokens;
+    // Keep source boundaries explicit so an edit cannot propose across files.
+    for (auto &[old, new_text] : edits) {
+        if (old.empty() || old == new_text || new_text.size() > budget)
+            continue;
+        for (auto &body : bodies) {
+            auto start = body.find(old);
+            if (start == body.npos || body.size() > budget)
+                continue;
+            auto changed = body;
+            for (size_t i = start; i != changed.npos && changed.size() <= budget;
+                 i = changed.find(old, i + new_text.size()))
+                changed.replace(i, old.size(), new_text);
+            if (changed.size() > budget)
+                continue;
+            budget -= changed.size();
+            auto ids = encode(changed);
+            tokens.insert(tokens.end(), ids.begin(), ids.end());
+            tokens.push_back(-1);
+        }
+    }
+    return tokens;
+}
+std::vector<int> Tokenizer::forced_tool_prefix(const Json &req) const {
+    if (!req.has("tool_choice") || !req.has("tools"))
+        return {};
+    auto &choice = req.at("tool_choice");
+    std::string name;
+    if (choice.has("function"))
+        name = choice.at("function").text("name");
+    else if (choice.value.index() == 3 && choice.str() == "required" && req.at("tools").array().size() == 1)
+        name = req.at("tools").array()[0].at("function").text("name");
+    else
+        return {};
+    const Json *function = nullptr;
+    for (auto &tool : req.at("tools").array())
+        if (tool.has("function") && tool.at("function").text("name") == name)
+            function = &tool.at("function");
+    require(function && !name.empty(), "unknown required tool");
+    std::vector<int> result;
+    auto marker = [&](std::string text) {
+        auto it = special.find(text);
+        if (it != special.end())
+            result.push_back(it->second);
+        else {
+            auto ids = encode(text);
+            result.insert(result.end(), ids.begin(), ids.end());
+        }
+    };
+    if (reasoning_effort(req) != "off")
+        marker("</think>");
+    marker("<tool_call>");
+    std::string literal = "\n{\"name\": " + Json(name).dump() + ", \"arguments\": {";
+    if (function->has("parameters")) {
+        auto &schema = function->at("parameters");
+        if (schema.has("required") && !schema.at("required").array().empty() && schema.has("properties")) {
+            auto key = schema.at("required").array().front().str();
+            if (schema.at("properties").has(key)) {
+                auto &property = schema.at("properties").at(key);
+                literal += Json(key).dump() + ": ";
+                if (property.has("type") && property.at("type").value.index() == 3 &&
+                    property.text("type") == "string")
+                    literal += "\"";
+            }
+        }
+    }
+    auto body = encode(literal);
+    result.insert(result.end(), body.begin(), body.end());
+    return result;
+}
+std::vector<std::vector<int>> Tokenizer::tool_literals(const Json &req) const {
+    std::vector<std::vector<int>> literals;
+    if (!req.has("tools"))
+        return literals;
+    auto marker = special.find("<tool_call>");
+    auto start = marker == special.end() ? encode("<tool_call>") : std::vector<int>{marker->second};
+    for (auto &tool : req.at("tools").array()) {
+        auto &f = tool.has("function") ? tool.at("function") : tool;
+        auto name = f.text("name");
+        if (name.empty())
+            continue;
+        for (auto text : {"\n<function=" + name + ">\n<parameter=",
+                          "\n{\"name\": " + Json(name).dump() + ", \"arguments\": {",
+                          "\n{\"name\":" + Json(name).dump() + ",\"arguments\":{"}) {
+            auto &ids = literals.emplace_back(start);
+            auto tail = encode(text);
+            ids.insert(ids.end(), tail.begin(), tail.end());
+        }
+    }
+    return literals;
+}
+std::vector<int> Tokenizer::chat(const Json &req, size_t *schema_end) const {
     std::vector<int> out;
     auto plain = [&](std::string_view str) {
         auto v = encode(str);
@@ -256,14 +384,29 @@ std::vector<int> Tokenizer::chat(const Json &req) const {
             plain(tool.dump(true));
             plain("\n");
         }
-        plain("</tools>\n\nIf you choose to call a function, use exactly this format:\n");
-        tag("<tool_call>");
-        plain("\n");
-        plain("<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</"
-              "function>\n");
-        tag("</tool_call>");
+        plain("</tools>\n\n");
+        if (schema_end)
+            *schema_end = out.size();
+        if (!forced_tool_prefix(req).empty()) {
+            plain("Call the selected function using a JSON object inside ");
+            tag("<tool_call>");
+            plain(" and ");
+            tag("</tool_call>");
+            plain(". Put the function name in name and the requested parameter values in arguments. Supply "
+                  "every required property.");
+        } else {
+            plain("If you choose to call a function, use exactly this format:\n");
+            tag("<tool_call>");
+            plain("\n");
+            plain("<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</"
+                  "parameter>\n</"
+                  "function>\n");
+            tag("</tool_call>");
+        }
     }
     end();
+    if (schema_end && (!req.has("tools") || req.at("tools").array().empty()))
+        *schema_end = out.size();
     auto strip = [](std::string v) {
         auto start = v.find_first_not_of(" \t\n\r");
         return start == v.npos ? std::string() : v.substr(start, v.find_last_not_of(" \t\n\r") - start + 1);

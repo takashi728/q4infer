@@ -1,6 +1,7 @@
 #pragma once
 #include "model.h"
 #include <random>
+#include <unordered_map>
 namespace q4 {
 struct Sampling {
     double temperature = 1, top_p = 1;
@@ -11,7 +12,30 @@ Prob distribution(const std::vector<float> &, Sampling);
 int sample(const Prob &, std::mt19937_64 &);
 int verify_token(int candidate, const Prob &target, const Prob &draft, std::mt19937_64 &);
 std::vector<int> lookup(std::span<const int> prefix, int limit);
+class ContextIndex {
+  public:
+    // A request owns the index. Only committed target tokens enter its history.
+    void extend(std::span<const int> history);
+    std::vector<int> propose(std::span<const int> history, int anchor, int limit);
+    std::vector<int> match(std::span<const int> query, int anchor, std::span<const int> source, int limit,
+                           int &order, bool overlap = false) const;
+
+  private:
+    std::unordered_map<uint64_t, int> end_positions;
+    size_t indexed = 0;
+};
 struct Generation {
+    ContextIndex index, edits;
+    std::vector<int> source_tokens;
+    size_t shortlist_seen = 0;
+    void add_sources(std::vector<int> source) {
+        source_tokens = std::move(source);
+        edits.extend(source_tokens);
+    }
+    void set_literals(const std::vector<std::vector<int>> &);
+    std::vector<int> literal(std::span<const int>, int anchor, int limit) const;
+    std::unordered_map<uint64_t, std::vector<int>> literal_tails;
+    int pending = -1;
     int verified = 0, accepted = 0, lookup_drafts = 0, steps = 0;
 };
 void prefill(Model &, std::span<const int>, bool with_mtp = true);
@@ -29,6 +53,7 @@ struct PrefixCache {
         std::unique_ptr<Entry> entry;
     };
     explicit PrefixCache(size_t budget = 128ul << 30) : budget(budget) {}
+    size_t bytes() const { return used; }
     size_t restore(Model &, const std::string &, std::span<const int>);
     void store(Model &, const std::string &);
 
