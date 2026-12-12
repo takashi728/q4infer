@@ -668,11 +668,21 @@ __global__ void top(const float *x, int e, int k, int *ids, float *p, size_t bat
             __syncthreads();
         }
     if (i < k) {
-        float denom = 0;
-        for (int j = 0; j < k; j++)
+        // Cumulative boundaries on a binary32-exact grid conserve router mass,
+        // including when independently rounded 1/k values would not sum to one.
+        float denom = 0, before = 0, through = 0;
+        for (int j = 0; j < k; j++) {
+            float previous = denom;
             denom += expf(scores[j] - scores[0]);
+            if (j == i) {
+                before = previous;
+                through = denom;
+            }
+        }
         ids[i] = indices[i];
-        p[i] = expf(scores[i] - scores[0]) / denom;
+        int lo = __float2int_rn((before / denom) * 0x1p24f);
+        int hi = __float2int_rn((through / denom) * 0x1p24f);
+        p[i] = (hi - lo) * 0x1p-24f;
     }
 }
 __global__ void glu(const float *g, const float *u, float *out, int d, int n, int stride,
@@ -709,18 +719,18 @@ __global__ void convolution(const float *x, const float *w, float *hist, float *
     if (i >= d)
         return;
     for (int token = 0; token < count; ++token) {
-        int t = pos[token], h = (k - 1) * dil;
+        size_t t = pos[token], h = conv_history(k, dil);
         float v = x[i] * w[i * k + k - 1];
         for (int j = 0; j < k - 1; ++j) {
-            int p = t - (k - 1 - j) * dil;
-            if (p >= 0)
-                v += hist[(p % h) * d + i] * w[i * k + j];
+            size_t lag = conv_history(k - j, dil);
+            if (lag <= t)
+                v += hist[((t - lag) % h) * d + i] * w[i * k + j];
         }
         if (h)
             hist[(t % h) * d + i] = x[i];
         y[i] = silu(v);
         if (trail && token + 1 < count)
-            for (int j = 0; j < h; ++j)
+            for (size_t j = 0; j < h; ++j)
                 trail[(size_t(token) * h + j) * d + i] = hist[j * d + i];
         x += stride;
         y += stride;
@@ -758,6 +768,8 @@ __global__ void recurrence(const float *qkv, const float *ba, const float *a, co
         float kn = rsqrtf(ks + eps), qn = rsqrtf(qs + eps) * rsqrtf(float(d));
         float al = alpha[h] + dt[h], decay = expf(a[h] * (fmaxf(al, 0.f) + log1pf(expf(-fabsf(al)))));
 
+        // Preserve strictly positive decay when the binary32 exponential underflows.
+        decay = fmaxf(decay, 0x1p-149f);
         float pred = 0;
 #pragma unroll
         for (int u = 0; u < Max / 32; u++)
@@ -1213,18 +1225,18 @@ __global__ void prep(Attention a, const int *pos, AttInputs in, AttState st, siz
         scale = in.iqn;
     } else {
         d = a.index_dim;
-        auto raw = st.raw + t * d;
+        auto raw = st.raw + size_t(t) * d;
         for (int j = threadIdx.x; j < d; j += 128)
             raw[j] = in.ik[j];
         __syncthreads();
         if ((t + 1) % a.pool)
             return;
         int first = t + 1 - a.pool;
-        x = st.pooled + (first / a.pool) * d;
+        x = st.pooled + size_t(first / a.pool) * d;
         for (int j = threadIdx.x; j < d; j += 128) {
             float v = 0;
             for (int p = first; p <= t; p++)
-                v += p < pos[0] ? st.raw[p * d + j] : raw_input[(p - pos[0]) * stride + j];
+                v += p < pos[0] ? st.raw[size_t(p) * d + j] : raw_input[(p - pos[0]) * stride + j];
             x[j] = v / a.pool;
         }
         t = first;
@@ -1241,7 +1253,7 @@ __global__ void prep(Attention a, const int *pos, AttInputs in, AttState st, siz
     rotate(x, a.rot, t, a.base);
     __syncthreads();
     if (blockIdx.x >= a.heads && blockIdx.x < a.heads + a.kv) {
-        int off = (t * a.kv + h) * (1 + (d + 3) / 4);
+        auto off = kv_offset(t, h, a.kv, 1 + (d + 3) / 4);
         __shared__ float kmax[128], vmax[128];
         float ka = 0, va = 0;
         for (int i = threadIdx.x; i < d; i += 128) {
@@ -1284,7 +1296,7 @@ __global__ void block_scores(Attention a, const int *pos, const float *q, const 
     for (int h = 0; h < a.index_heads; h++) {
         float dot = 0;
         for (int j = 0; j < a.index_dim; j++)
-            dot += q[h * a.index_dim + j] * p[b * a.index_dim + j];
+            dot += q[h * a.index_dim + j] * p[size_t(b) * a.index_dim + j];
         score += fmaxf(0.f, dot);
     }
     scores[b] = score * rsqrtf(float(a.index_dim));
@@ -1346,15 +1358,15 @@ __global__ void attention_tiles(Attention a, const int *pos, const float *q, Att
     int h = blockIdx.y, lane = threadIdx.x % 32, warp = threadIdx.x / 32, kv = h / (a.heads / a.kv),
         row = 1 + (a.dim + 3) / 4;
     q += h * 2 * a.dim;
-    partial += (h * gridDim.x + blockIdx.x) * (a.dim + 2);
+    partial += (size_t(h) * gridDim.x + blockIdx.x) * (a.dim + 2);
     __shared__ float weights[32];
-    __shared__ int offsets[32];
+    __shared__ size_t offsets[32];
     if (threadIdx.x < n)
         offsets[threadIdx.x] =
-            ((selected ? selected[first + threadIdx.x] : int(first + threadIdx.x)) * a.kv + kv) * row;
+            kv_offset(selected ? selected[first + threadIdx.x] : int(first + threadIdx.x), kv, a.kv, row);
     __syncthreads();
     for (int i = warp; i < n; i += 4) {
-        int off = offsets[i];
+        auto off = offsets[i];
         auto key = reinterpret_cast<const int8_t *>(st.keys + off + 1);
         float score = 0;
         for (int j = lane; j < a.dim; j += 32)
@@ -1395,7 +1407,7 @@ __global__ void attention_merge(Attention a, const int *pos, const float *q, con
     out += blockIdx.z * stride;
 
     int h = blockIdx.x, tiles = (live_cells(a, *pos) + 31) / 32;
-    partial += h * max_tiles * (a.dim + 2);
+    partial += size_t(h) * max_tiles * (a.dim + 2);
     float peak = -INFINITY, den = 0;
     for (int i = 0; i < tiles; i++)
         peak = fmaxf(peak, partial[i * (a.dim + 2) + a.dim]);
@@ -1512,14 +1524,14 @@ __global__ void draft_scores(const float *q, const float *prefix, const float *n
     float sum = 0;
     for (int i = 0; i < d; i++)
         sum = fmaf(q[i], key[i], sum);
-    scores[t * stride + h * span + j] = sum * rsqrtf(float(d));
+    scores[t * stride + size_t(h) * span + j] = sum * rsqrtf(float(d));
 }
 __global__ void draft_values(const float *scores, const float *prefix, const float *noise, float *out,
                              int heads, int kv, int d, const int *pos, int count, int window, size_t stride,
                              int span) {
     int t = blockIdx.z, h = blockIdx.x, anchor = pos[0], begin = window ? max(0, pos[t] - window + 1) : 0;
     int n = anchor + count - begin;
-    scores += t * stride + h * span;
+    scores += t * stride + size_t(h) * span;
     extern __shared__ float tmp[];
     float peak = -INFINITY;
     for (int i = threadIdx.x; i < n; i += 128)

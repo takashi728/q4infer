@@ -53,6 +53,10 @@ struct State {
     void rewind();
 
   private:
+    friend class Model;
+    // Borrowed from the current verification graph until its workspace is reused.
+    int verified_count = 0, retained_count = 0;
+    const float *verified_rows = nullptr;
     std::unique_ptr<Device> backup;
     int saved_next = -1;
     size_t saved_length = 0;

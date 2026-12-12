@@ -50,7 +50,8 @@ void Model::setup_flash(const Gguf &g) {
         l.factors = dim("factor_dim");
         l.scale = g.number("lilicorr.logit_scale");
         l.epsilon = g.number("lilicorr.vector_eps");
-        require(!fselect && l.width % l.heads == 0 && l.epsilon > 0, "invalid LiLiCorr geometry");
+        require(!fselect && l.width % l.heads == 0 && l.top * (l.top + 1) <= d && l.epsilon > 0,
+                "invalid LiLiCorr geometry");
         l.context = trunk.alloc(size_t(capacity) * d, d);
         l.pitch = 3 * d + 20 * l.width + 2 * l.mlp + 3 * l.factors + 32;
         l.workspace =

@@ -135,8 +135,9 @@ Model::Model(const Gguf &g, const Gguf *adapter, int cap, bool optimized_head, c
             l.conv = st.alloc(size_t(kernel - 1) * sd * (2 * kh + vh));
             l.delta = st.alloc(size_t(sd) * sd * vh);
         } else {
-            l.pool = ratios.at(i);
-            require(l.pool > 0 && l.pool <= att.top, "invalid QSA compression ratio");
+            auto ratio = ratios.at(i);
+            require(ratio > 0 && ratio <= att.top && att.top % ratio == 0, "invalid QSA compression ratio");
+            l.pool = int(ratio);
             size_t kv = (1 + (att.dim + 3) / 4) * att.kv;
             l.att = {st.alloc(cap * kv, kv), st.alloc(cap * kv, kv),
                      st.alloc(size_t(cap) * att.index_dim, att.index_dim),
@@ -144,7 +145,7 @@ Model::Model(const Gguf &g, const Gguf *adapter, int cap, bool optimized_head, c
         }
         if (std::find(ple_layers.begin(), ple_layers.end(), i) != ple_layers.end()) {
             l.has_ple = true;
-            l.ple = st.alloc(size_t(ple_kernel - 1) * ple->multipliers.size() * d * h);
+            l.ple = st.alloc(conv_history(ple_kernel, ple->multipliers.size()) * d * h);
         }
         layers.push_back(l);
     }
@@ -466,6 +467,8 @@ void Model::build(int count, Pass pass, bool compact) {
             auto b = linear("output.weight.lora_b", a, r, vocab);
             add_scaled(s, logits, b, alpha, vocab);
         }
+        if (pass == Pass::Verify)
+            rt->verify_rows[rt->capture_key] = logits;
         if (!mtp && !compare_ids)
             check(cudaMemcpyAsync(last_logits, logits + (s.count - 1) * s.stride, vocab * 4,
                                   cudaMemcpyDeviceToDevice, s));
@@ -583,6 +586,13 @@ std::vector<std::vector<float>> Model::run(std::span<const int> input, Pass pass
     bool mtp = pass == Pass::Chain || pass == Pass::Draft || pass == Pass::Teacher || pass == Pass::Align;
     if (pass == Pass::Diffuse)
         require(!trunk.tokens.empty(), "DFlash requires target context");
+    auto &st = mtp ? draft : trunk;
+    require(fits_batch(st.tokens.size(), input.size(), capacity),
+            "context capacity exceeded or invalid batch");
+    int count = int(input.size());
+    for (int t : input)
+        require(t >= 0 && t < vocab, "token id outside vocabulary");
+    trunk.verified_count = 0;
     if (pass == Pass::Verify) {
         auto trail = [&](size_t n) {
             return allocations.emplace_back(std::make_unique<Device>(std::max<size_t>(1, n) * 15 * 4))
@@ -600,14 +610,8 @@ std::vector<std::vector<float>> Model::run(std::span<const int> input, Pass pass
             }
         for (auto &l : layers)
             if (l.has_ple && !l.ple_trail)
-                l.ple_trail = trail(size_t(ple_kernel - 1) * ple->multipliers.size() * d * h);
+                l.ple_trail = trail(conv_history(ple_kernel, ple->multipliers.size()) * d * h);
     }
-    auto &st = mtp ? draft : trunk;
-    int count = input.size();
-    require(count > 0 && count <= 16 && st.tokens.size() + count <= capacity,
-            "context capacity exceeded or invalid batch");
-    for (int t : input)
-        require(t >= 0 && t < vocab, "token id outside vocabulary");
     int key = ((((int(pass) * 2 + bool(next)) * 2 + use_flash) * 2 + profile) * 17) + count;
     key = (key * 2 + compare_ids) * 66 + sample_count;
     // Only full pools participate in selection. Keep raw keys when later
@@ -672,6 +676,11 @@ std::vector<std::vector<float>> Model::run(std::span<const int> input, Pass pass
         rt->collect(key, timings_ms);
     if (pass == Pass::Diffuse || pass == Pass::Chain)
         return out;
+    if (pass == Pass::Verify) {
+        trunk.verified_rows = rt->verify_rows.at(key);
+        trunk.verified_count = count;
+        trunk.retained_count = compare_ids ? next->front() >> 24 : count;
+    }
     st.tokens.insert(st.tokens.end(), input.begin(), input.end());
     st.next_id = next && !sample_count ? next->back() & 0xffffff : -1;
     if (out.empty())
@@ -681,8 +690,13 @@ std::vector<std::vector<float>> Model::run(std::span<const int> input, Pass pass
     return out;
 }
 void Model::accept_prefix(int count, int keep, const std::vector<float> &logits) {
-    require(keep > 0 && keep < count && count <= 16 && count <= trunk.tokens.size(),
+    require(keep > 0 && keep < count && count == trunk.verified_count &&
+                (logits.empty() || logits.size() == vocab),
             "invalid verification prefix");
+    trunk.verified_count = 0;
+    if (logits.empty() && keep != trunk.retained_count)
+        check(cudaMemcpyAsync(last_logits, trunk.verified_rows + size_t(keep - 1) * available, vocab * 4,
+                              cudaMemcpyDeviceToDevice, rt->s));
     auto restore = [&](float *state, const float *trail, size_t words) {
         if (words)
             check(cudaMemcpyAsync(state, trail + (keep - 1) * words, words * 4, cudaMemcpyDeviceToDevice,
@@ -702,7 +716,7 @@ void Model::accept_prefix(int count, int keep, const std::vector<float> &logits)
     }
     for (auto &l : layers)
         if (l.has_ple)
-            restore(l.ple, l.ple_trail, size_t(ple_kernel - 1) * ple->multipliers.size() * d * h);
+            restore(l.ple, l.ple_trail, conv_history(ple_kernel, ple->multipliers.size()) * d * h);
     check(cudaMemcpyAsync(hidden, wide_outputs + (keep - 1) * d * h, d * h * 4, cudaMemcpyDeviceToDevice,
                           rt->s));
     trunk.tokens.resize(trunk.tokens.size() - count + keep);

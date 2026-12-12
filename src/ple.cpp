@@ -17,7 +17,7 @@ Ple::Ple(const Gguf &g)
         require(sizes[h] && offsets[h] < t.rows() && sizes[h] <= t.rows() - offsets[h],
                 "invalid PLE head range");
     matrix = {nullptr, int(t.dims[0]), int(t.rows()), 1, int(t.type), int(f.bytes), int(f.block), 1};
-    slots = std::min<size_t>(t.rows(), (256ul << 20) / (4 * matrix.cols));
+    slots = cache_slots(t.rows(), matrix.cols);
     require(slots > 0, "PLE row too wide");
     cache = std::make_unique<Device>(size_t(slots) * matrix.cols * 4);
     tags = std::make_unique<Device>(size_t(slots) * 8);

@@ -45,6 +45,12 @@ bool grouped_swiglu(Stream, Matrix gate, Matrix up, const float *, const int *id
                     int groups, bool merged);
 void swiglu(Stream, const float *, const float *, float *, int, int, int);
 void experts_sum(Stream, float *, const float *, const float *, const float *, const float *, int, int);
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+    inline constexpr size_t conv_history(int kernel, int dilation) {
+    return size_t(kernel - 1) * dilation;
+}
 void conv(Stream, const float *, const float *, float *, float *, int, int, int, const int *, float *trail);
 struct DeltaJournal {
     float *initial = nullptr, *inputs = nullptr;
@@ -59,6 +65,12 @@ struct Attention {
     int dim, heads, kv, index_dim, index_heads, pool, top, rot, capacity;
     float base, eps;
 };
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+    inline size_t kv_offset(int cell, int head, int kv_heads, int row_words) {
+    return (size_t(cell) * kv_heads + head) * row_words;
+}
 struct AttInputs {
     float *q, *k, *iq;
     const float *v, *ik, *qn, *kn, *iqn, *ikn;

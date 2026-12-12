@@ -10,16 +10,28 @@ from fixture import fixture, write
 from golden_qwen4exp import oracle, norm, rope, softmax, silu
 
 
-def check(root, exe):
+def check(
+    root,
+    exe,
+    *,
+    seed=1953,
+    prefix=None,
+    anchor=3,
+    top=4,
+    width=16,
+    taps=2,
+    block=8,
+    reverse_taps=False,
+):
     w, base, _ = fixture(root)
-    rng = np.random.default_rng(1953)
-    d, nh, nk, dh, ff, group, taps, rank, top = 64, 4, 2, 8, 40, 8, 2, 8, 4
+    rng = np.random.default_rng(seed)
+    d, nh, nk, dh, ff, group, rank = 64, 4, 2, 8, 40, 8, 8
     vocab = len(w["output.weight"])
     meta = {"general.architecture": "dflash", "tokenizer.ggml.mask_token_id": 19}
     config = {
         "block_count": 2,
-        "block_size": 8,
-        "target_layers": [0, 1],
+        "block_size": block,
+        "target_layers": [1, 0] if reverse_taps else [0, 1],
         "embedding_length": d,
         "attention.head_count": nh,
         "attention.head_count_kv": nk,
@@ -63,11 +75,22 @@ def check(root, exe):
             add(p + "ffn_" + name + ".weight", ff, d)
         add(p + "ffn_down.weight", d, ff)
     companion = root / "dflash.gguf"
-    prefix, anchor = [17, 2, 4, 5, 31, 2, 4, 9], 3
+    prefix = [17, 2, 4, 5, 31, 2, 4, 9] if prefix is None else prefix
     features = []
     oracle(w, prefix, features=features)
-    context = norm(np.stack(features) @ f["fc.weight"].T, f["enc.output_norm.weight"])
-    for count, conv_head in [(2, True), (5, True), (8, False), (8, True)]:
+    features = np.stack(features).reshape(len(prefix), 2, d)
+    if reverse_taps:
+        features = features[:, ::-1, :]
+    context = norm(
+        features.reshape(len(prefix), 2 * d) @ f["fc.weight"].T,
+        f["enc.output_norm.weight"],
+    )
+    for count, conv_head in [
+        (2, True),
+        (min(5, block), True),
+        (block, False),
+        (block, True),
+    ]:
         metadata = {
             k: v
             for k, v in meta.items()
@@ -188,7 +211,7 @@ def check(root, exe):
     f = {k: v for k, v in f.items() if not k.startswith("selector_")}
     for key in ("dflash.selector_rank", "dflash.selector_top_k"):
         del meta[key]
-    width, heads, mlp, factors = 16, 2, 24, 5
+    heads, mlp, factors = 2, 24, 5
     meta.update(
         {
             "lilicorr.hidden_size": width,
@@ -240,7 +263,9 @@ def check(root, exe):
     prob = np.take_along_axis(softmax(logits[1:]), cand, axis=-1)
     lp = np.log(prob)
     ranks = np.broadcast_to(np.arange(top), lp.shape)
-    ft = np.stack((lp, prob, lp - lp[:, :1], ranks / (top - 1), ranks == 0), axis=-1)
+    ft = np.stack(
+        (lp, prob, lp - lp[:, :1], ranks / max(1, top - 1), ranks == 0), axis=-1
+    )
     ft = (ft - ft.mean(-1, keepdims=True)) / np.sqrt(ft.var(-1, keepdims=True) + 1e-5)
     ft = ft * f["blk.3.ffn_norm.weight"] + f["blk.3.ffn_norm.bias"]
     state = linear("blk.3.ffn_down", silu(linear("blk.3.ffn_up", ft)))
@@ -297,7 +322,7 @@ def check(root, exe):
             "--dflash",
             companion,
             "--draft-tokens",
-            "7",
+            str(block - 1),
             "--tokens",
             ",".join(map(str, prefix + [anchor])),
             "--dflash-logits",

@@ -30,6 +30,7 @@ struct Model::Runtime {
         }
     }
     std::map<int, cudaGraphExec_t> graphs;
+    std::map<int, const float *> verify_rows;
     Runtime() { check(cudaStreamCreateWithFlags(&s.handle, cudaStreamDefault)); }
     ~Runtime() {
         for (auto [k, g] : graphs)

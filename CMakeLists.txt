@@ -40,3 +40,19 @@ add_test(NAME dflash2_numpy COMMAND "${PYTHON}" "${PROJECT_SOURCE_DIR}/tests/gol
 add_executable(q4infer_batched tests/batched.cpp)
 target_link_libraries(q4infer_batched PRIVATE engine)
 add_test(NAME batched_quant COMMAND q4infer_batched)
+
+add_test(NAME formal_invariants COMMAND "${PROJECT_SOURCE_DIR}/.venv/bin/python"
+  "${PROJECT_SOURCE_DIR}/formal/verify_invariants.py" --historical)
+add_executable(q4infer_properties tests/property/property_tests.cpp tests/property/gpu_property_tests.cpp src/tokenizer.cpp)
+target_link_libraries(q4infer_properties PRIVATE engine)
+add_test(NAME property_tests COMMAND q4infer_properties "${fixtures}")
+set_tests_properties(property_tests PROPERTIES FIXTURES_REQUIRED mini_model TIMEOUT 240)
+add_test(NAME property_external COMMAND "${PYTHON}" "${PROJECT_SOURCE_DIR}/tests/property/external_properties.py"
+  --exe $<TARGET_FILE:q4infer> --properties $<TARGET_FILE:q4infer_properties>
+  --fixture "${fixtures}/mini-00001-of-00002.gguf" --cxx "${CMAKE_CXX_COMPILER}" --nvcc "${CMAKE_CUDA_COMPILER}")
+add_test(NAME property_pi COMMAND q4infer_pi_sse $<TARGET_FILE:q4infer> "${fixtures}/protocol/mini-00002-of-00002.gguf"
+  "${PYTHON}" "${PROJECT_SOURCE_DIR}/tests/property/external_properties.py")
+set_tests_properties(property_external property_pi PROPERTIES FIXTURES_REQUIRED mini_model TIMEOUT 240)
+if(EXISTS "${PI_ADAPTER}")
+  set_tests_properties(property_pi PROPERTIES ENVIRONMENT "Q4INFER_PI_ADAPTER=${PI_ADAPTER}")
+endif()

@@ -1,4 +1,5 @@
 #include "server.h"
+#include "stream_parser.h"
 #include <arpa/inet.h>
 #include <chrono>
 #include <functional>
@@ -75,244 +76,7 @@ Request read_request(int fd) {
     }
     return r;
 }
-// Hold back a partial UTF-8 scalar when a BPE token splits a character.
-size_t complete_bytes(std::string_view s) {
-    size_t n = s.size();
-    if (!n)
-        return 0;
-    size_t p = n - 1;
-    while (p && (s[p] & 0xc0) == 0x80)
-        --p;
-    unsigned char lead = s[p];
-    int need = lead < 128 ? 1 : lead < 224 ? 2 : lead < 240 ? 3 : 4;
-    return n - p < size_t(need) ? p : n;
-}
-struct Parser {
-    std::function<void(O)> emit;
-    const Json &request;
-    std::string id;
-    bool thinking, named_json, tool = false;
-    std::string pending, body, name;
-    size_t sent = 0;
-    int index = 0;
-    std::string content, reasoning;
-    A calls;
-    size_t xml_pos = 0;
-    bool xml_closed = false, invalid = false;
-    O xml_values;
-    Json parameter(const std::string &key, const std::string &value) const {
-        if (request.has("tools"))
-            for (auto &spec : request.at("tools").array()) {
-                auto &f = spec.has("function") ? spec.at("function") : spec;
-                if (f.text("name") == name && f.has("parameters") && f.at("parameters").has("properties")) {
-                    auto &props = f.at("parameters").at("properties");
-                    if (props.has(key) && props.at(key).has("type") &&
-                        props.at(key).at("type").value.index() == 3 &&
-                        props.at(key).text("type") != "string") {
-                        try {
-                            return Json::parse(value);
-                        } catch (const std::exception &) {
-                        }
-                    }
-                }
-            }
-        return value;
-    }
-    void xml() {
-        if (xml_closed)
-            return;
-        if (name.empty()) {
-            auto start = body.find("<function="), end = body.find('>', start);
-            if (end == body.npos)
-                return;
-            name = body.substr(start + 10, end - start - 10);
-            xml_pos = end + 1;
-            delta("", true);
-            delta("{", false);
-        }
-        while (true) {
-            auto pos = body.find("<parameter=", xml_pos), close_fn = body.find("</function>", xml_pos);
-            if (close_fn < pos) {
-                delta("}", false);
-                xml_closed = true;
-                return;
-            }
-            if (pos == body.npos)
-                return;
-            auto tag = body.find('>', pos), close = body.find("</parameter>", tag);
-            if (close == body.npos)
-                return;
-            auto key = body.substr(pos + 11, tag - pos - 11), value = body.substr(tag + 1, close - tag - 1);
-            if (value.starts_with('\n'))
-                value.erase(0, 1);
-            if (value.ends_with('\n'))
-                value.pop_back();
-            auto typed = parameter(key, value);
-            delta((xml_values.empty() ? "" : ",") + Json(key).dump() + ":" + typed.dump(), false);
-            xml_values[key] = typed;
-            xml_pos = close + 12;
-        }
-    }
-    void text(std::string s) {
-        if (s.empty())
-            return;
-        (thinking ? reasoning : content) += s;
-        emit({{thinking ? "reasoning_content" : "content", s}});
-    }
-    void delta(std::string arg, bool first) {
-        O f{{"arguments", arg}}, call{{"index", index}};
-        if (first) {
-            f["name"] = name;
-            call["id"] = id + "-" + std::to_string(index);
-            call["type"] = "function";
-        }
-        call["function"] = f;
-        emit({{"tool_calls", A{call}}});
-    }
-    void incremental() {
-        // JSON object arguments are delimited by balanced braces; quoted braces
-        // and escapes must survive across token boundaries.
-        auto first = body.find_first_not_of(" \t\n\r");
-        if (first != body.npos && body[first] == '<') {
-            xml();
-            return;
-        }
-        auto a = body.find("\"arguments\"");
-        if (a == body.npos)
-            return;
-        auto colon = body.find(':', a + 11);
-        if (colon == body.npos)
-            return;
-        auto begin = body.find_first_not_of(" \r\n\t", colon + 1);
-        if (begin == body.npos || body[begin] != '{')
-            return;
-        if (name.empty()) {
-            auto n = body.find("\"name\"");
-            if (n == body.npos || n >= a)
-                return;
-            auto cut = body.rfind(',', a);
-            if (cut == body.npos)
-                return;
-            try {
-                name = Json::parse(body.substr(0, cut) + "}").text("name");
-            } catch (const std::exception &) {
-                return;
-            }
-            if (name.empty())
-                return;
-            delta("", true);
-        }
-        bool quoted = false, escaped = false;
-        int depth = 0;
-        size_t end = begin;
-        for (; end < body.size(); end++) {
-            char c = body[end];
-            if (escaped) {
-                escaped = false;
-                continue;
-            }
-            if (quoted && c == '\\') {
-                escaped = true;
-                continue;
-            }
-            if (c == '"')
-                quoted = !quoted;
-            else if (!quoted && c == '{')
-                depth++;
-            else if (!quoted && c == '}' && --depth == 0) {
-                end++;
-                break;
-            }
-        }
-        size_t len = complete_bytes(std::string_view(body).substr(begin, end - begin));
-        if (len > sent) {
-            delta(body.substr(begin + sent, len - sent), false);
-            sent = len;
-        }
-    }
-    void finish_tool() {
-        std::string args;
-        if (trim(body).starts_with("<function=")) {
-            xml();
-            require(xml_closed, "incomplete XML tool call");
-            args = Json(xml_values).dump();
-        } else {
-            auto v = Json::parse(body);
-            auto &arg = v.at("arguments");
-            args = arg.value.index() == 3 ? arg.str() : arg.dump();
-            if (name.empty()) {
-                name = v.at("name").str();
-                delta("", true);
-                delta(args, false);
-            } else
-                incremental();
-        }
-        calls.emplace_back(O{{"id", id + "-" + std::to_string(index)},
-                             {"type", "function"},
-                             {"function", O{{"name", name}, {"arguments", args}}}});
-        index++;
-        body.clear();
-        name.clear();
-        sent = xml_pos = 0;
-        xml_closed = false;
-        xml_values.clear();
-        tool = false;
-    }
-    void push(std::string_view fragment, bool end = false) {
-        pending += fragment;
-        while (!pending.empty()) {
-            std::vector<std::string_view> tags =
-                tool ? std::vector<std::string_view>{"</tool_call>"}
-                     : std::vector<std::string_view>{"<think>", "</think>", "<tool_call>"};
-            if (tool && named_json)
-                tags.clear();
-            size_t at = pending.size();
-            std::string_view found;
-            for (auto t : tags) {
-                auto p = pending.find(t);
-                if (p < at) {
-                    at = p;
-                    found = t;
-                }
-            }
-            if (found.empty() && !end) {
-                for (auto t : tags)
-                    for (size_t n = 1; n < t.size() && n <= pending.size(); n++)
-                        if (pending.ends_with(t.substr(0, n)))
-                            at = std::min(at, pending.size() - n);
-                at = complete_bytes(std::string_view(pending).substr(0, at));
-            }
-            auto chunk = pending.substr(0, at);
-            if (tool) {
-                body += chunk;
-                incremental();
-            } else
-                text(chunk);
-            pending.erase(0, at + found.size());
-            if (found.empty())
-                break;
-            if (found == "</tool_call>") {
-                try {
-                    finish_tool();
-                } catch (const std::exception &) {
-                    invalid = true;
-                    if (name.empty())
-                        text("<tool_call>" + body + "</tool_call>");
-                    tool = false;
-                    body.clear();
-                    name.clear();
-                    sent = xml_pos = 0;
-                    xml_values.clear();
-                    xml_closed = false;
-                }
-            } else if (found == "<tool_call>") {
-                tool = true;
-                thinking = false;
-            } else
-                thinking = found == "<think>";
-        }
-    }
-};
+using streaming::Parser;
 void complete(int fd, Model &model, const Tokenizer &tok, PrefixCache &cache, Request &r, int drafts,
               bool lookup, uint64_t seq, bool &streaming) {
     auto &req = r.body;
@@ -383,7 +147,6 @@ void complete(int fd, Model &model, const Tokenizer &tok, PrefixCache &cache, Re
     }
     model.update_shortlist(tokens);
     int count = 0;
-    std::string finish = "length";
     NamedToolBoundary boundary;
     bool done = false;
     std::string held;
@@ -439,8 +202,7 @@ void complete(int fd, Model &model, const Tokenizer &tok, PrefixCache &cache, Re
         }
     }
     parser.push(held, true);
-    if (done && !parser.invalid && !parser.tool)
-        finish = parser.calls.empty() ? "stop" : "tool_calls";
+    auto finish = streaming::finish_reason(done, parser);
     if (model.trunk.tokens.size() == tokens.size() + count)
         cache.store(model, session);
     O usage{{"prompt_tokens", int(tokens.size())},

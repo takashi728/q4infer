@@ -10,6 +10,9 @@ class Model {
           const Gguf *companion = nullptr);
     ~Model();
     Model(const Model &) = delete;
+    static constexpr bool fits_batch(size_t history, size_t width, size_t limit) {
+        return width > 0 && width <= 16 && history <= limit && width <= limit - history;
+    }
     // Trunk verification consumes one to sixteen tokens and returns each prediction.
     std::vector<std::vector<float>> forward(std::span<const int> input, Pass pass = Pass::Trunk);
     std::vector<int> predict(std::span<const int>, Pass pass = Pass::Trunk);

@@ -303,7 +303,7 @@ std::vector<int> generate_step(Model &m, Sampling options, std::mt19937_64 &rng,
         m.forward(tokens, Pass::Align);
     return tokens;
 }
-size_t PrefixCache::restore(Model &m, const std::string &session, std::span<const int> tokens) {
+PrefixCache::Entry *PrefixCache::find(const std::string &session, std::span<const int> tokens) {
     const auto it = sessions.find(session);
     Entry *hit = nullptr;
     if (it != sessions.end()) {
@@ -322,6 +322,10 @@ size_t PrefixCache::restore(Model &m, const std::string &session, std::span<cons
                 hit = n->entry.get();
         }
     }
+    return hit;
+}
+size_t PrefixCache::restore(Model &m, const std::string &session, std::span<const int> tokens) {
+    auto *hit = find(session, tokens);
     if (!hit) {
         m.reset();
         return 0;
@@ -337,8 +341,11 @@ void PrefixCache::store(Model &m, const std::string &session) {
     size_t bytes = m.trunk.snapshot_bytes() + m.draft.snapshot_bytes();
     if (bytes > budget)
         return;
-    // Evict whole session trees, including compressed edge storage.
-    while (used + bytes > budget && !sessions.empty()) {
+    auto *existing = find(session, m.trunk.tokens);
+    size_t replaced =
+        existing && existing->trunk.tokens.size() == m.trunk.tokens.size() ? existing->bytes : 0;
+    // Charge the net replacement before evicting other sessions.
+    while (!fits(used - replaced, bytes, budget) && !sessions.empty()) {
         auto oldest = sessions.end();
         uint64_t minimum = UINT64_MAX;
         size_t removed = 0;
@@ -362,6 +369,8 @@ void PrefixCache::store(Model &m, const std::string &session) {
                 removed = bytes;
             }
         }
+        if (oldest->first == session)
+            replaced = 0;
         sessions.erase(oldest);
         used -= removed;
     }

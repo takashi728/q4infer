@@ -30,6 +30,7 @@ void State::restore(const Snapshot &snap) {
     for (auto &r : regions)
         n += r->live(snap.tokens.size());
     require(n == snap.data.size(), "snapshot shape mismatch");
+    verified_count = 0;
     size_t at = 0;
     for (auto &r : regions) {
         auto len = r->live(snap.tokens.size());
@@ -43,6 +44,7 @@ void State::restore(const Snapshot &snap) {
     tokens = snap.tokens;
 }
 void State::reset() {
+    verified_count = 0;
     for (auto &r : regions)
         if (!r->stride)
             check(cudaMemset(r->data.p, 0, r->words * 4));
@@ -69,6 +71,7 @@ void State::checkpoint() {
 }
 void State::rewind() {
     require(backup && saved_length <= tokens.size(), "missing transaction checkpoint");
+    verified_count = 0;
     size_t at = 0;
     for (auto &r : regions)
         if (!r->stride) {

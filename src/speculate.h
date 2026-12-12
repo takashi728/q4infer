@@ -54,10 +54,12 @@ struct PrefixCache {
     };
     explicit PrefixCache(size_t budget = 128ul << 30) : budget(budget) {}
     size_t bytes() const { return used; }
+    static bool fits(size_t used, size_t bytes, size_t budget) { return bytes <= budget - used; }
     size_t restore(Model &, const std::string &, std::span<const int>);
     void store(Model &, const std::string &);
 
   private:
+    Entry *find(const std::string &, std::span<const int>);
     size_t budget, used = 0;
     uint64_t clock = 0;
     std::map<std::string, Node> sessions;
