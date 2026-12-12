@@ -1,0 +1,27 @@
+{
+	"providers": {
+		"q4infer": {
+			"baseUrl": "http://127.0.0.1:8080/v1",
+			"api": "openai-completions",
+			"apiKey": "local",
+			"models": [
+				{
+					"id": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+					"name": "Qwen4 35B A3B (q4infer)",
+					"reasoning": true,
+					"input": ["text"],
+					"contextWindow": 4096,
+					"maxTokens": 2048,
+					"cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+					"compat": {
+						"supportsStore": false,
+						"supportsDeveloperRole": false,
+						"supportsUsageInStreaming": true,
+						"supportsFinishReason": true,
+						"sendSessionAffinityHeaders": true
+					}
+				}
+			]
+		}
+	}
+}
