@@ -14,6 +14,46 @@ const noise =
     { length: 210 },
     (_, i) => `// Historic migration ${i + 1}: previously deployed profiles retain their public identifiers.`,
   ).join("\n") + "\n";
+// Each carrier publishes a separate 512-zone tariff table. Zero denotes a
+// prepaid delivery. The oracle derives expected rates independently of the files.
+const carriers = ["alpine", "coastal", "delta", "inland", "metro", "valley"];
+const zone = (i) => "Z" + String(i).padStart(3, "0");
+const tariff = (i, carrier) => ((i + 5 * carrier) % 17) * 25;
+const longTask = {
+  name: "prepaid zone tariffs",
+  logLines: 400,
+  goals: [
+    "Audit the six carrier tariff adapters for the prepaid-zone billing regression. Start by running node check.mjs for the integration log. Read each carrier module with the read tool to compare its lookup and exported API. A listed zero-cent zone must stay free; unknown zones must still use the carrier fallback. Repair affected adapters without changing published rates or exports. Verify the result.",
+  ],
+  files: Object.fromEntries(
+    carriers.map((carrier, k) => {
+      const table = Array.from({ length: 512 }, (_, i) => `  ${zone(i)}: ${tariff(i, k)},`).join("\n");
+      const lookup = [1, 4].includes(k) ? "||" : "??";
+      return [
+        carrier + ".mjs",
+        `// Published zone tariffs, in cents. Generated from the carrier manifest.
+const cents = {
+${table}
+};
+
+export function quote(zone, fallback = 975) {
+  return cents[zone] ${lookup} fallback;
+}
+`,
+      ];
+    }),
+  ),
+  checks: `for (const [carrier, zone] of ${JSON.stringify(carriers.map((n, k) => [n, zone((17 - ((5 * k) % 17)) % 17)]))}) {
+    const {quote} = await import('./' + carrier + '.mjs');
+    assert.equal(quote(zone),0,carrier + ' prepaid ' + zone);
+    assert.equal(quote('UNKNOWN'),975);
+  }`,
+  hidden: `for(const [k, carrier] of ${JSON.stringify(carriers)}.entries()){
+    const {quote}=await import('./'+carrier+'.mjs');
+    for(let i=0;i<512;i++)assert.equal(quote('Z'+String(i).padStart(3,'0'),913),((i+5*k)%17)*25);
+    for(const missing of ['Z512','ZZZ',''])assert.equal(quote(missing,913),913);
+  }`,
+};
 const tasks = [
   {
     name: "retry policy",
@@ -50,13 +90,15 @@ const tasks = [
     checks: `for(const name of ['cache','queue','report']){const mod=await import('./'+name+'.mjs');assert.equal(mod[name+'Key'](' AbC  '),'abc');}`,
     hidden: `const {normalizeKey}=await import('./keys.mjs');assert.equal(normalizeKey(' One \\t Two '),'one-two');for(const n of ['cache','queue','report']){const m=await import('./'+n+'.mjs');assert.equal(m[n+'Key'](' A  B '),'a-b');assert.match((await import('node:fs')).readFileSync(n+'.mjs','utf8'),/import[^;]*normalizeKey[^;]*keys\\.mjs/);}`,
   },
+  longTask,
 ];
 const variants = [
   ["FHA", "fha", false],
   ["EoCC", "eocc", false],
   ["SAC", "sac", false],
   ["q4pi", "eocc", true],
-];
+].filter(([name]) => !process.env.Q4PI_VARIANT || process.env.Q4PI_VARIANT === name);
+if (!variants.length) throw new Error("unknown Q4PI_VARIANT");
 function sandbox(root) {
   return [
     "bwrap",
@@ -104,7 +146,7 @@ for (const [variant, regime, codesign] of variants)
     fs.writeFileSync(
       path.join(root, "check.mjs"),
       imports +
-        `for(let i=0;i<160;i++) console.log('build: validated generated configuration row',i);\n` +
+        `for(let i=0;i<${task.logLines ?? 160};i++) console.log('build: validated generated configuration row',i);\n` +
         task.checks +
         "console.log('checks passed');\n",
     );
@@ -115,7 +157,7 @@ for (const [variant, regime, codesign] of variants)
       goal: task.goals[0],
       regime,
       codesign,
-      threshold: 3000,
+      threshold: 6000,
       verify: "node check.mjs",
       client,
       launcher,

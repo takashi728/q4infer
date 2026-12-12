@@ -27,6 +27,11 @@ const definitions = [
     "Retrieve archived lines by ID, or search records by query.",
     ["record_id?", "query?", "start?", "end?"],
   ],
+  [
+    "finish",
+    "End the current task with a concise answer to the user after the requested work is complete. Call alone.",
+    ["answer"],
+  ],
   ["compact", "Distill the current conversation into semantic state.", []],
   [
     "branch",
@@ -201,7 +206,22 @@ export class Toolset {
         if (name === "read") body += "\nRelevant lines\n" + relevant(text, this.goal);
         body = clip(body, 4800);
       }
-      return { text: `${a.path} (${lines} lines), record_id=${id}\n${body}`, id };
+      const shown = new Set([...body.matchAll(/^(\d+): /gm)].map((m) => Number(m[1])));
+      const ranges = [];
+      for (const n of [...shown].sort((a, b) => a - b)) {
+        if (ranges.at(-1)?.[1] === n - 1) ranges.at(-1)[1] = n;
+        else ranges.push([n, n]);
+      }
+      const spans = ranges.map(([lo, hi]) => (lo === hi ? lo : lo + "-" + hi));
+      const declarations = symbols(text)
+        .filter(([n]) => shown.has(n))
+        .map(([n, s]) => n + ": " + s);
+      const excerpt = body
+        .split("\n")
+        .filter((line) => /^\d+: /.test(line) && !/^\d+: \s*(?:\/\/|#|[{};]*$)/.test(line));
+      const detail = clip(excerpt.join("\n"), 280);
+      const fact = ["lines " + spans.join(","), ...declarations, detail].filter(Boolean).join(" | ");
+      return { text: `${a.path} (${lines} lines), record_id=${id}\n${body}`, id, fact };
     }
     if (name === "edit" || name === "write") {
       const exists = fs.existsSync(p),

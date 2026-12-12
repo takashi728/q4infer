@@ -1,54 +1,58 @@
 # q4pi harness ablation on RTX 5090
 
-This experiment measures a local coding agent over two fresh repositories per configuration. Each run used the published AtomicChat Qwen4-35B-A3B AD-IQ4_XS split checkpoint, Repair LoRA and Q8_0 DFlash2 on one RTX 5090. The server used 65,536 native context slots, the optimized proposal head and a maximum of 15 draft tokens. The host ran Node v26.12.1 with zero external npm dependencies in the harness.
+Full q4pi passed 3/3 tasks in 37.57 seconds. FHA passed 3/3 in 140.51 seconds. Full q4pi reduced the largest active context by 92.2% and aggregate wall time by 73.3% (3.74× speedup). EoCC was the fastest configuration at 26.96 seconds.
 
-EoCC summarizes at a threshold, SAC updates a bounded semantic state after an action, and selective reading retrieves evidence from an external record. q4pi implements those mechanisms in the harness around the existing Qwen checkpoint. The evaluation uses local fixtures and its own executable checks. [Belcak et al., sections 2.4 and 5](https://arxiv.org/html/2611.05306v1)
+## Measured results
 
-## Results
-
-A task pass requires the agent to return a final answer within 18 action turns per user instruction and pass the independent repository checks. The refactor must also pass its intermediate milestone. The separate final-checks column reports the outcome of executing the independent final assertions even when the loop exhausted its budget.
-
-| Configuration | Task passes | Final checks | Peak context | Prompt + output tokens | Wall seconds | Committed decode tok/s | End-to-end tok/s | Draft acceptance | Cached prompt tokens |
+| Configuration | Tasks passed | Final checks passed | Peak context tokens | Prompt + output tokens | Wall seconds | Committed decode tok/s | End-to-end tok/s | Draft acceptance | Cached prompt tokens |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| FHA | 2/2 (100%) | 2/2 | 10,798 | 111,594 | 37.702563 | 156.17 | 57.85 | 69.87% | 90,756 |
-| EoCC | 2/2 (100%) | 2/2 | 3,083 | 61,500 | 45.052588 | 147.99 | 74.16 | 65.21% | 38,727 |
-| SAC | 0/2 (0%) | 1/2 | 2,853 | 137,295 | 139.124790 | 167.79 | 81.02 | 68.73% | 60,544 |
-| q4pi | 0/2 (0%) | 1/2 | 3,366 | 115,576 | 86.075984 | 160.51 | 56.93 | 68.79% | 61,459 |
+| FHA | 3/3 | 3/3 | 59,522 | 340,767 | 140.509639 | 138.62 | 20.06 | 69.12% | 258,111 |
+| EoCC | 3/3 | 3/3 | 3,946 | 53,951 | 26.964321 | 174.49 | 96.28 | 70.89% | 41,454 |
+| SAC | 3/3 | 3/3 | 3,896 | 59,102 | 61.131704 | 150.54 | 65.84 | 66.83% | 24,576 |
+| q4pi | 3/3 | 3/3 | 4,652 | 68,138 | 37.569373 | 177.75 | 71.41 | 71.71% | 46,405 |
 
-Peak is the largest server-reported `context_used` for any request. Prompt totals include cache hits and repeated prefills. Output totals include reasoning, tool syntax, summaries and final answers as counted by q4infer. Committed decode rate divides total completion tokens by summed server decode time. End-to-end rate uses harness wall time, including tool execution, compaction, prefix restoration and the intermediate milestone. The final independent judge and session cleanup run after the timer stops. Acceptance divides total accepted by total verified draft positions. Summary inference is charged in every metric.
+Each configuration ran once per task, in fresh workspaces and sessions, on the same running server during the reported trial. A pass requires a final model answer within 18 action turns per instruction, the intermediate milestone where applicable, and the independent judge. The wall clock includes workspace indexing, inference, tools and the intermediate milestone. It stops before the final judge and session cleanup. The peak is the largest server-reported `context_used`. Token totals include cached input, tool calls and reasoning. Committed decode rate divides completion tokens by summed server decode time. Draft acceptance divides accepted by verified draft positions.
 
-EoCC completed both tasks with a 71.4% smaller peak context than FHA. FHA had the shortest total wall time. SAC and full co-design each produced a correct retry repair but exhausted the turn budget before returning a final answer. Both also exhausted the budget on the refactor; the final whitespace-normalization assertion failed. The full configuration saw cached prefixes on five of eight requests carrying a parent header. The comparison covers one measured run per task and configuration.
+## Per-task measurements
 
-## Per-task counters
+| Configuration | Task | Passed | Calls | Compactions | Parent hits/requests | Peak | Prompt | Output | Cached | Accepted/verified | Decode ms | Wall seconds |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| FHA | retry policy | yes | 5 | 0 | 0/0 | 10,175 | 34,472 | 698 | 24,604 | 492/694 | 4402.382163 | 16.724822205 |
+| FHA | key normalization | yes | 10 | 0 | 0/0 | 11,013 | 73,856 | 1,251 | 63,063 | 861/1243 | 8067.020709 | 21.992066236 |
+| FHA | prepaid zone tariffs | yes | 6 | 0 | 0/0 | 59,522 | 229,621 | 869 | 170,444 | 583/864 | 7859.676839 | 101.792750426 |
+| EoCC | retry policy | yes | 5 | 0 | 0/0 | 2,986 | 10,508 | 649 | 7,774 | 456/645 | 3765.297627 | 7.027522818 |
+| EoCC | key normalization | yes | 10 | 0 | 0/0 | 3,946 | 25,919 | 1,169 | 22,173 | 848/1161 | 6197.019295 | 10.925618161 |
+| EoCC | prepaid zone tariffs | yes | 6 | 0 | 0/0 | 3,682 | 14,928 | 778 | 11,507 | 525/774 | 4915.058933 | 9.011180401 |
+| SAC | retry policy | yes | 4 | 3 | 0/0 | 2,596 | 7,827 | 621 | 3,072 | 439/615 | 3532.857808 | 8.826162346 |
+| SAC | key normalization | yes | 10 | 9 | 0/0 | 2,667 | 20,629 | 1,079 | 9,216 | 776/1072 | 5850.543957 | 18.543296999 |
+| SAC | prepaid zone tariffs | yes | 10 | 9 | 0/0 | 3,896 | 26,621 | 2,325 | 12,288 | 1458/2313 | 17353.338667 | 33.762245127 |
+| q4pi | retry policy | yes | 5 | 0 | 1/2 | 3,197 | 11,336 | 769 | 6,411 | 556/765 | 4271.558972 | 9.826118636 |
+| q4pi | key normalization | yes | 10 | 0 | 2/2 | 3,809 | 25,973 | 1,033 | 20,642 | 734/1025 | 5751.946175 | 12.104372821 |
+| q4pi | prepaid zone tariffs | yes | 9 | 0 | 1/1 | 4,652 | 28,146 | 881 | 19,352 | 621/875 | 5071.139913 | 15.638882020 |
 
-Times below retain nanosecond wall-clock resolution and the server's accumulated decode milliseconds. A branch hit is a request carrying the parent header that reported a positive cached prefix.
+A parent hit is a request carrying `x-branch-from` and reporting a positive cached prefix. A compaction updates local state and makes zero inference requests. Selective reads kept the EoCC and full q4pi runs below their compaction threshold on these fixtures. SAC compacted after every action batch.
 
-| Configuration | Task | Pass | Final checks | Calls | Compactions | Branch hits/requests | Peak | Prompt | Output | Cached | Accepted/verified | Decode ms | Wall seconds |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| FHA | retry policy | yes | yes | 7 | 0 | 0/0 | 8,519 | 42,931 | 824 | 34,805 | 577/826 | 5374.584527 | 15.561866683 |
-| FHA | key normalization | yes | yes | 10 | 0 | 0/0 | 10,798 | 66,482 | 1,357 | 55,951 | 944/1351 | 8591.032940 | 22.140696554 |
-| EoCC | retry policy | yes | yes | 6 | 0 | 0/0 | 2,711 | 11,181 | 661 | 8,712 | 474/660 | 3667.774328 | 6.663033677 |
-| EoCC | key normalization | yes | yes | 22 | 4 | 0/0 | 3,083 | 46,978 | 2,680 | 30,015 | 1702/2677 | 18907.425270 | 38.389554157 |
-| SAC | retry policy | no | yes | 36 | 18 | 0/0 | 2,853 | 68,701 | 4,788 | 31,976 | 3042/4766 | 33659.550536 | 74.389935055 |
-| SAC | key normalization | no | no | 36 | 18 | 0/0 | 2,205 | 57,322 | 6,484 | 28,568 | 4657/6436 | 33521.182218 | 64.734854953 |
-| q4pi | retry policy | no | yes | 25 | 7 | 2/3 | 3,366 | 60,970 | 3,192 | 34,058 | 2150/3183 | 20791.885751 | 51.432513936 |
-| q4pi | key normalization | no | no | 23 | 5 | 3/5 | 3,145 | 49,706 | 1,708 | 27,401 | 1213/1706 | 9735.160154 | 34.643470446 |
+A separate real-weight EoCC probe forced compaction after three observations and a long initial request. It retained the last two observations and restored 3,072 cached tokens. The original prompt contained 3,881 tokens and the compacted prompt contained 3,918, including the new state note. Referencing the pinned goal removed a redundant copy that had previously expanded this prompt to 7,651 tokens. The live CTest also verifies reuse of a 1,024-token checkpoint that falls inside the initial goal.
 
-- SAC, retry policy: action turn limit reached. Final repository assertions passed.
-- SAC, key normalization: action turn limit reached. Final repository assertions failed.
-- q4pi, retry policy: action turn limit reached. Final repository assertions passed.
-- q4pi, key normalization: action turn limit reached. Final repository assertions failed.
+## Workloads
 
-## Workloads and controls
+- **Retry policy** repairs capped backoff and HTTP 429 handling. The public check emits 160 build-log lines. The independent judge exercises the retry classification boundaries and ten attempts with different delay parameters.
+- **Key normalization** moves three consumers onto a shared export, with a separate follow-up changing internal whitespace. A midpoint judge requires the original whitespace behavior. The final judge checks consumer imports, the shared export and behavior across all three consumers.
+- **Prepaid zone tariffs** audits six 519-line carrier modules, each with a published 512-zone rate table. Two adapters charge the fallback tariff for zero-cent deliveries. The task requests a read of every carrier and starts with a 400-line integration log. The independent judge checks all 3,072 rates and custom fallbacks on missing zones.
 
-- **Retry scheduler.** Locate two interacting defects in backoff and HTTP status classification. The public command emits 160 build-log lines. The independent judge checks the 429 exception, 5xx boundaries, unaffected statuses and ten backoff attempts with a different base and cap.
-- **Key normalization.** Move three consumers onto one shared helper across four source files while preserving original behavior. A follow-up changes the treatment of internal spaces and tabs. The judge checks the shared export, consumer imports and outputs. One module in each workload has 210 lines of migration comments before the implementation.
-- **FHA** uses raw file reads and command output, full conversation history and fixed low effort. **EoCC** uses selective observations and threshold compaction. **SAC** executes one environment action per context and requests a short state update. **q4pi** uses EoCC with selective observations, source proposals, adaptive effort and a branch-backed verification hook after edits and writes. The baseline configurations omit the branch tool and out-of-band sources. All use the same speculative engine.
-- The measured EoCC threshold is 3,000 estimated tokens to exercise compaction on these small repositories. The CLI default is 10,000. Inference is greedy. Each action request allows 1,536 output tokens; each summary allows 384. Runs use fresh files and session IDs. The server stays up across the fixed configuration order, so later runs can reuse initialized CUDA graphs. Each task/configuration has one measured trial. The two-task pass fractions are descriptive and settings change together.
+## Controls and interpretation
+
+FHA retains raw reads, full command output and conversation history. EoCC uses selective reads and compacts at 6,000 estimated tokens, retaining two turns. SAC presents the most recent action batch with its observations and a bounded view of the evidence index. The full configuration adds out-of-band source speculation, adaptive reasoning effort and branch-backed completion verification to EoCC. All configurations can run the public verifier through Bash. The full configuration also runs it automatically if a model offers a final answer with unchecked edits. The CLI default EoCC threshold is 10,000. [Harness usage](../q4pi/README.md)
+
+The original two-task run at `6074184` recorded 2/2 for FHA and EoCC and 0/2 for SAC and full q4pi. EoCC previously peaked at 3,083 tokens against FHA’s 10,798. That revision also measured median CLI launch to help at 18.12 ms and to the first REPL prompt at 26.64 ms over 31 launches each. Startup was outside this evaluation. The present comparison uses three tasks, so timing and context reductions use the FHA baseline from this run.
+
+An initial three-task tuning run exposed repeated verification commands after successful edits. The harness now distinguishes a wrapped shell invocation from a passing verifier, identifies repeated successful commands, and accepts a standalone `finish` action through the same gate as a prose answer. Both forms carry the model's own final answer and count toward the turn budget. Hidden judge outcomes are unavailable to the agent.
+
+The preceding full run also passed all 12 cells and measured 37.48 seconds for full q4pi against 140.25 seconds for FHA. The tables report the subsequent run after the long-goal fix. These three controlled fixtures compare the configurations together. Attributing a speedup to an individual feature requires separate ablations. [Paper mechanics](https://arxiv.org/html/2611.05306v1)
 
 ## Reproduction
 
-From the repository root, start the server in one terminal and run the evaluation in another. The evaluator creates disposable workspaces. Its Bash commands and independent judges run inside Bubblewrap with the workspace mounted writable, the journal read-only and networking unshared.
+The measured server used the published split AD-IQ4_XS target, Repair LoRA and Q8_0 DFlash2 companion on a single RTX 5090. The host used Node v26.12.1. All configurations used greedy inference, the optimized proposal head, 15 draft positions, 65,536 context slots and at most 1,536 output tokens per action. The evaluator runs FHA, EoCC, SAC and full q4pi in that order. Shell commands and judges run inside Bubblewrap with a writable fixture, read-only journal and isolated networking.
 
 ```sh
 ./build/q4infer --ctx 65536 --port 8080 --spec hybrid --draft-tokens 15 \
@@ -58,10 +62,8 @@ From the repository root, start the server in one terminal and run the evaluatio
   --dflash models/dflash2-Qwen4-35B-A3B-Q8_0.gguf
 
 Q4INFER_URL=http://127.0.0.1:8080/v1 node q4pi/eval/bench_harness.mjs
+ctest --test-dir build --output-on-failure
+.venv/bin/python formal/verify_invariants.py
 ```
 
-Across 31 local process launches each, the executable's median time to `--help` exit was 18.12 ms and median time to the first REPL prompt was 26.64 ms. The slowest observed prompt took 28.28 ms. The prompt measurement used an empty workspace and stopped timing before sending the first task. Repository indexing and model inference begin with a task.
-
-A separate real-weight headless CLI smoke test used the read tool to recover a workspace-specific build identifier and emitted both JSON telemetry and the correct final answer.
-
-The Release build passed all 13 CTest suites, including `q4pi_unit` and `q4pi_live`. The live fixture checked streamed reasoning, content, tool arguments, telemetry, parent prefix reuse and child survival after clearing the parent. The standalone engine proof runner returned UNSAT on all 58 invariants. [Harness usage](../q4pi/README.md)
+All 13 CTest suites passed, including 18 q4pi unit cases and the live SSE and cache test. The standalone solver returned UNSAT for the negation of each of the 58 engine invariants.

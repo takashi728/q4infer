@@ -6,7 +6,7 @@ const help = `q4pi [--task TEXT] [--json] [--regime eocc|sac|fha] [--threshold T
      [--max-turns N] [--max-tokens N]
 
 With no task, enter a conversation in the current workspace. Type /exit to quit.
---json emits one JSON event per line. --verify runs after edit and write.
+--json emits one JSON event per line. --verify checks pending edits before completion.
 `;
 try {
   const { values: v } = parseArgs({

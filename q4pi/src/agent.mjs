@@ -6,9 +6,6 @@ import { Context, Sources, clip, effort } from "./context.mjs";
 import { Toolset, tools } from "./tools.mjs";
 import { checkpoint, repoMap } from "./workspace.mjs";
 
-const summaryPrompt =
-  "Update the compact task state for another coding agent. Return only a JSON object with string arrays verified_facts, active_plan, open_hypotheses, dead_ends. Include exact paths, symbols, evidence IDs and next steps. Distinguish observations from hypotheses. Maximum 3 short items per field.";
-
 export class Agent {
   constructor({
     root = process.cwd(),
@@ -52,23 +49,27 @@ export class Agent {
     this.branches = [];
     this.failed = false;
     this.autoGuard = false;
+    this.dirtySinceVerify = false;
+    this.verifyFailures = 0;
     this.calls = [];
     this.started = performance.now();
     this.record.append("system", this.context.prefix, { tools: this.tools, session: this.session });
     this.record.append("task", goal, { session: this.session, regime });
   }
-  async request(messages, reasoning, kind = "action") {
-    const summary = kind === "summary";
+  async request(messages, reasoning, gated) {
+    const kind = "action";
     const r = await this.client.complete({
       messages,
       tools: this.tools,
       session: this.session,
       parent: this.parent,
       key: this.context.key,
-      sources: summary ? [] : this.sources.values(),
+      sources: this.sources.values(),
       effort: reasoning,
-      maxTokens: summary ? 384 : this.maxTokens,
-      onDelta: (d) => this.onEvent({ type: "delta", kind, delta: d }),
+      maxTokens: this.maxTokens,
+      onDelta: (d) => {
+        if (!gated || !d.content) this.onEvent({ type: "delta", kind, delta: d });
+      },
     });
     const branched = Boolean(this.parent);
     if (r.stats.cached_tokens > 0) this.parent = undefined;
@@ -86,22 +87,10 @@ export class Agent {
     this.record.append(kind, JSON.stringify(r.message), { session: this.session, finish: r.finish });
     return r;
   }
-  async compact() {
+  compact() {
     const c = this.context;
-    if (!c.window.length) return;
-    const r = await this.request(
-      [...c.messages(), { role: "user", content: summaryPrompt }],
-      "off",
-      "summary",
-    );
-    let summary;
-    try {
-      summary = JSON.parse(r.message.content.replace(/^\s*```(?:json)?\s*|\s*```\s*$/g, ""));
-    } catch {
-      summary = { open_hypotheses: [clip(r.message.content, 320)] };
-    }
-    c.compact(summary ?? {});
-    this.record.append("state", JSON.stringify(c.state), { regime: c.regime });
+    if (c.window.length)
+      c.compact(this.record.append("state", JSON.stringify(c.state), { regime: c.regime }));
   }
   async branch(action, label) {
     if (action === "checkpoint") {
@@ -118,6 +107,8 @@ export class Agent {
         failed: this.failed,
         last: this.last,
         autoGuard: this.autoGuard,
+        dirty: this.dirtySinceVerify,
+        verifyFailures: this.verifyFailures,
       });
       this.autoGuard = false;
       this.parent = this.session;
@@ -144,8 +135,9 @@ export class Agent {
       this.parent = b.parent;
       this.failed = recovery || b.failed;
       this.last = b.last;
+      this.dirtySinceVerify = b.dirty;
+      this.verifyFailures = b.verifyFailures;
       for (const fact of deadEnds) this.context.note("dead_ends", fact);
-      this.context.presented = JSON.stringify(this.context.state);
     }
     this.autoGuard = b.autoGuard;
     for (const child of this.branches.splice(index)) child.snap.discard();
@@ -167,6 +159,7 @@ export class Agent {
     const a = JSON.parse(args);
     if (name === "branch")
       return { text: await this.branch(a.action, a.label), rolledBack: a.action === "rollback" };
+    if (name === "finish") throw new Error("call finish alone with a nonempty answer");
     if (name === "compact") return { text: "Compaction requested.", compact: true };
     if (this.codesign && this.verify && ["edit", "write"].includes(name) && !this.branches.length) {
       await this.branch("checkpoint", "verify");
@@ -174,45 +167,96 @@ export class Agent {
     }
     if (name === "edit" || name === "write") for (const b of this.branches) b.snap.beforeWrite(a.path);
     const result = await this.ops.run(name, a);
-    if (result.modified) this.context.note("modified_files", result.modified);
-    if (result.modified && this.codesign && this.verify) {
-      const checked = await this.ops.run("bash", { command: this.verify });
-      result.text += "\nVerification: " + checked.text;
-      result.code = checked.code;
-      this.context.note("record_refs", checked.id);
-      if (checked.code !== 0)
-        this.context.note("dead_ends", this.verify + " failed: " + clip(checked.text, 240));
-      else {
-        this.context.note("verified_facts", this.verify + " exited 0 (record " + checked.id + ")");
-        // Keep the child identity and its pending parent header for the next inference.
-        if (this.autoGuard) await this.branch("commit");
-      }
+    if (result.modified) {
+      this.context.note("modified_files", result.modified);
+      this.dirtySinceVerify = true;
+    }
+    if (name === "bash" && this.verify && a.command.trim() === this.verify.trim()) {
+      result.verified = result.code === 0;
+      await this.checked(result);
     }
     return result;
+  }
+  async checked(result) {
+    const c = this.context;
+    c.note("record_refs", result.id);
+    const check = this.verify + " exited " + result.code + " (record_id=" + result.id + ")";
+    if (result.code === 0) {
+      c.note("verified_facts", check);
+      this.dirtySinceVerify = false;
+      this.verifyFailures = 0;
+      if (this.autoGuard) await this.branch("commit");
+    } else {
+      c.note("dead_ends", check);
+      if (this.dirtySinceVerify && ++this.verifyFailures >= 2 && this.autoGuard) {
+        await this.branch("rollback");
+        this.verifyFailures = 1; // A rejected completion still needs a passing check after restore.
+        result.rolledBack = true;
+        result.text +=
+          "\nRepeated verification failure. Restored the pre-edit checkpoint. Retry from the restored files.";
+      }
+    }
   }
   async run(maxTurns = 24) {
     const c = this.context;
     if (this.compactOnResume) {
-      await this.compact();
+      this.compact();
       this.compactOnResume = false;
     }
+    const successfulCommands = new Map();
     for (let step = 0; step < maxTurns; step++) {
       const reasoning = this.codesign ? effort(c.state.goal, this.failed, this.last) : "low";
-      const r = await this.request(c.messages(), reasoning);
-      if (!r.message.tool_calls?.length) {
+      const gated = this.codesign && this.verify && (this.dirtySinceVerify || this.verifyFailures > 0);
+      const r = await this.request(c.messages(), reasoning, gated);
+      this.failed = false;
+      const calls = r.message.tool_calls ?? [];
+      let answer;
+      if (calls.length === 1 && calls[0].function.name === "finish" && r.finish !== "length") {
+        try {
+          const { answer: text } = JSON.parse(calls[0].function.arguments);
+          if (typeof text === "string" && text.trim()) answer = text;
+        } catch {
+          // Malformed calls take the usual tool-error path below.
+        }
+      }
+      if (!calls.length || answer !== undefined) {
         if (r.finish === "length") throw new Error("model exhausted its output limit");
-        c.window.push([r.message]);
-        return r.message.content;
+        if (gated) {
+          const checked = await this.ops.run("bash", { command: this.verify });
+          await this.checked(checked);
+          this.last = "bash";
+          this.onEvent({
+            type: "tool",
+            name: "bash",
+            id: checked.id,
+            code: checked.code,
+            preview: clip(checked.text, 300),
+          });
+          if (checked.code !== 0) {
+            this.failed = true;
+            c.window.push([
+              { role: "user", content: "Completion check failed: " + this.verify + "\n" + checked.text },
+            ]);
+            if (c.needsCompaction()) this.compact();
+            continue;
+          }
+        }
+        const content = answer ?? r.message.content;
+        if ((gated || answer !== undefined) && content)
+          this.onEvent({ type: "delta", kind: "action", delta: { content } });
+        c.window.push([answer === undefined ? r.message : { role: "assistant", content }]);
+        return content;
       }
       const turn = [r.message];
+      let checkNotice;
       let compact = false,
         rollback = false;
-      for (const [i, call] of r.message.tool_calls.entries()) {
+      // Tool batches observe program order, including dependent writes.
+      for (const call of r.message.tool_calls) {
         let result;
         try {
           if (r.finish === "length")
             throw new Error("incomplete model tool call; retry with smaller arguments");
-          if (c.regime === "sac" && i > 0) throw new Error("SAC executes one action per turn");
           result = await this.act(call);
         } catch (e) {
           result = { text: "Tool error: " + e.message, code: 1 };
@@ -227,16 +271,37 @@ export class Agent {
         this.last = call.function.name;
         const id = this.record.append("observation", result.text, { tool: this.last, session: this.session });
         c.note("record_refs", id);
-        this.failed = result.code ? true : result.code === 0 ? false : this.failed;
-        if (result.code) {
-          let action = this.last;
-          if (action === "bash") {
-            try {
-              action = JSON.parse(call.function.arguments).command || action;
-            } catch {}
-          }
-          c.note("dead_ends", clip(action, 120) + " record " + id + ": " + clip(result.text, 160));
-        } else c.note("verified_facts", this.last + " record " + id + ": " + clip(result.text, 150));
+        this.failed ||= Boolean(result.code);
+        const args = JSON.parse(call.function.arguments) ?? {};
+        if (this.last === "bash") {
+          if (result.verified) checkNotice = "The configured check passed (record_id=" + result.id + ").";
+          else if (this.dirtySinceVerify && this.verify && args.command?.includes(this.verify))
+            checkNotice =
+              "The shell command wrapped the configured check. Run exactly " +
+              JSON.stringify(this.verify) +
+              " to verify pending edits. The harness archives the full output and reports the exit code.";
+          else if (result.code === 0 && successfulCommands.has(args.command))
+            checkNotice =
+              "This command already exited 0 since the last edit (record_id=" +
+              successfulCommands.get(args.command) +
+              ").";
+          else checkNotice = undefined;
+          if (result.code === 0) successfulCommands.set(args.command, result.id);
+          else successfulCommands.delete(args.command);
+        } else if (result.modified || result.code || result.rolledBack) {
+          successfulCommands.clear();
+          checkNotice = undefined;
+        }
+        const subject = args.path ?? args.command ?? args.pattern ?? args.glob ?? args.record_id ?? "";
+        const evidence = result.id ?? id;
+        c.note("record_refs", evidence);
+        const fact = this.last + " " + subject + " (record_id=" + evidence + ")";
+        if (result.code) c.note("dead_ends", fact + " exit " + result.code + ": " + clip(result.text, 240));
+        else
+          c.note(
+            "verified_facts",
+            fact + " " + (result.fact ?? (result.code === 0 ? "exit 0" : clip(result.text, 240))),
+          );
         let content = result.text;
         if (c.regime !== "fha") content = clip(content, 6000);
         content = "[record " + id + "]\n" + content;
@@ -247,8 +312,17 @@ export class Agent {
         if (rollback) break;
       }
       if (rollback) c.window.push([{ role: "user", content: "Branch rolled back. " + turn.at(-1).content }]);
-      else c.window.push(turn);
-      if (compact || c.needsCompaction()) await this.compact();
+      else {
+        if (checkNotice)
+          turn.push({
+            role: "user",
+            content:
+              checkNotice +
+              " Compare the changes to the current request. If all requested work is complete, call finish now with your answer. Otherwise finish the outstanding work.",
+          });
+        c.window.push(turn);
+      }
+      if (compact || c.needsCompaction()) this.compact();
     }
     throw new Error("action turn limit reached");
   }
@@ -263,10 +337,12 @@ export class Agent {
       c.window = last
         ? [[{ role: "user", content: "Previous outcome: " + clip(last.content || "", 1600) }]]
         : [];
-      c.presented = JSON.stringify(c.state);
+      this.compact();
     }
     c.window.push([{ role: "user", content: text }]);
     this.compactOnResume = c.regime === "eocc" && c.needsCompaction();
+    this.last = "";
+    this.failed = false;
     this.ops.goal = this.context.state.goal;
     this.record.append("user", text, { session: this.session });
   }

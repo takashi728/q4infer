@@ -14,11 +14,11 @@ The default endpoint is `http://127.0.0.1:8080/v1`. Set `Q4INFER_URL` or pass `-
 
 | Regime | Active context |
 |---|---|
-| `eocc` (default) | Append turns until the estimated context reaches `--threshold` (default 10,000). Ask the model for a bounded structured handoff, then resume with the state and a recent exchange. |
-| `sac` | Execute one action, observe the result and update the semantic state on a separate low-cost inference call. The next action receives the state and a bounded recent exchange. |
+| `eocc` (default) | Append turns until the estimated context reaches `--threshold` (default 10,000). Resume with the recorded state and the two most recent turns. |
+| `sac` | Update the semantic state locally after each action turn. Keep the entire last tool batch, including grouped reads and their observations. |
 | `fha` | Retain the conversation and raw reads up to the engine's configured context limit. |
 
-The system instructions, ordered tool schemas and initial repository outline are fixed for a task. The current goal, evidence, plan, modified files, hypotheses, failed approaches and record references occupy a separate state message. Its serialization stays stable between compactions. The threshold uses UTF-8 bytes divided by three as a token estimate. The HUD uses actual server token counts.
+The system instructions, ordered tool schemas, initial repository outline and first user goal stay fixed across compactions and follow-ups. The current goal, evidence, plan, modified files, hypotheses, failed approaches and record references occupy a separate state message. Compaction archives the full state index and renders a bounded view with a record ID for recall. Reads record the path, observed line ranges and declarations. The threshold uses UTF-8 bytes divided by three as a token estimate. The HUD uses actual server token counts.
 
 A read of more than 120 lines ordinarily returns a declaration outline and relevant numbered excerpts. Use an explicit line range for exact text, or `recall` for archived evidence. Recent file contents and diffs also enter a deduplicated 64 KiB proposal budget through `speculate_sources`. The server bills only the visible prompt. Changes of reasoning effort can reduce cache hits because the q4infer chat template places effort before its tool declarations.
 
@@ -27,9 +27,10 @@ A read of more than 120 lines ordinarily returns a declaration outline and relev
 - `read`, `outline`, `grep` and `find` inspect workspace files. Read and recall line numbers are one-based and inclusive. Git workspaces use tracked and non-ignored files for discovery.
 - `edit` requires a unique exact match. `write` creates or replaces a file. Both use same-directory atomic rename, return unified diff feedback and archive the complete diff.
 - `bash` runs under the local user's shell permissions. The journal stores stdout, stderr, exit status and timeout status. The default deadline is 30 seconds. Long output is distilled for selective regimes.
+- `finish` submits a model-authored answer as a standalone tool action. It uses the same completion check as a prose answer.
 - `branch` accepts `checkpoint`, `rollback` or `commit` and an optional label. A child uses a new server session with `x-branch-from`. Rollback restores workspace files, the semantic state, working window, source hints and parent session. The journal keeps the history of the attempt. A named rollback can unwind nested checkpoints.
 - A checkpoint includes tracked and non-ignored regular files and symlink entries, including dirty and untracked source. Explicit writes to ignored files also save their preimages. Ignored build products created by shell commands are outside the snapshot. The agent expects exclusive use of the working files during a rollback.
-- Pass `--verify COMMAND` to checkpoint before a mutation and run that command after each successful edit or write. A failure stays available for inspection, raises reasoning effort on the next action and allows repair or rollback. A successful automatic check commits the child. Finish or exit clears the harness's server sessions.
+- Pass `--verify COMMAND` to checkpoint before the first edit or write. A final answer with pending changes triggers the command. Running that exact command successfully through Bash also satisfies the gate until the next edit. On failure the agent receives the exit status, output and record ID and retries with high reasoning effort. Two failed checks on an automatic checkpoint roll it back. A passing check commits the automatic checkpoint. Finish or exit clears the harness's server sessions.
 
 The workspace journal is `.q4pi/record.jsonl`. The record API appends and fsyncs numbered records. It seeks by byte offset for ID lookup. A query without an ID searches newest records first. The file and checkpoints are ordinary user-owned storage; the CLI's local shell has the same filesystem privileges as its operator.
 

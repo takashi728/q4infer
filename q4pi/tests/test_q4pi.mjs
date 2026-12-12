@@ -77,13 +77,25 @@ test("pinned prefix, bounded SAC state, threshold transition and unabridged FHA"
       c.note("record_refs", i + 1);
       if (c.needsCompaction()) {
         saw = true;
-        c.compact({ active_plan: ["plan " + i] });
+        c.note("active_plan", "plan " + i);
+        c.compact();
       }
-      assert.deepEqual(c.messages()[0], prefix);
+      assert.deepEqual(c.messages().slice(0, 2), [prefix, state]);
       if (regime === "sac") assert.ok(c.size() < 5000 && c.window.length === 1);
     }
     assert.equal(saw, regime !== "fha");
-    assert.ok(c.state.record_refs.length <= 12);
+    assert.deepEqual(
+      c.state.record_refs,
+      Array.from({ length: 80 }, (_, i) => i + 1),
+    );
+    if (regime === "eocc") {
+      c.compact();
+      assert.deepEqual(
+        c.window.map((t) => t[0].content.slice(0, 9)),
+        ["record 78", "record 79"],
+      );
+      assert.equal(JSON.parse(c.presented).record_refs.length, 12);
+    }
     if (regime === "fha") {
       assert.equal(c.window.length, 80);
       assert.deepEqual(c.messages()[1], state);
@@ -187,106 +199,172 @@ test("client reassembles fragmented UTF-8, tool arguments, reason and final stat
   assert.ok(!JSON.stringify(received.body.messages).includes("hidden diff"));
 });
 
-test("failed verification routes high; rollback restores dirty files, sources, semantic state and parent identity", async (t) => {
-  const root = tmp(t),
-    requests = [],
-    clears = [];
-  fs.writeFileSync(path.join(root, "dirty"), "unsaved");
-  const client = {
-    clear: async (s) => clears.push(s),
-    complete: async (opts) => {
-      requests.push(opts);
-      return { message: { role: "assistant", content: "done" }, stats, usage, finish: "stop" };
-    },
-  };
-  const agent = new Agent({ root, goal: "replace a literal", verify: "exit 2", client });
-  t.after(() => agent.close());
-  const parent = agent.session;
-  agent.sources.add("old", "old");
-  const r = await agent.act(call("e", "edit", { path: "dirty", old_text: "unsaved", new_text: "changed" }));
-  assert.equal(r.code, 2);
-  agent.failed = true;
-  assert.equal(agent.context.state.dead_ends.length, 1);
-  assert.notEqual(agent.session, parent);
-  fs.writeFileSync(path.join(root, "extra"), "extra");
-  fs.unlinkSync(path.join(root, "dirty"));
-  await agent.run();
-  assert.equal(requests[0].parent, parent);
-  assert.equal(requests[0].effort, "high");
-  const child = agent.session;
-  await agent.branch("rollback");
-  assert.equal(agent.session, parent);
-  assert.deepEqual(clears, [child]);
-  assert.equal(fs.readFileSync(path.join(root, "dirty"), "utf8"), "unsaved");
-  assert.ok(!fs.existsSync(path.join(root, "extra")));
-  assert.deepEqual(agent.sources.values(), ["old"]);
-  assert.deepEqual(agent.context.state.modified_files, []);
-  assert.ok(agent.context.state.dead_ends.length);
-  assert.equal(effort("rename x", false), "off");
-});
-
-test("agent requests model-assisted SAC compaction and retains one completed action", async (t) => {
-  const root = tmp(t);
-  fs.writeFileSync(path.join(root, "a"), "one");
-  const requests = [];
-  const client = {
-    clear: async () => {},
-    complete: async (req) => {
-      requests.push(structuredClone({ ...req, onDelta: undefined }));
-      const msg =
-        requests.length === 1
-          ? { role: "assistant", content: "", tool_calls: [call("c", "read", { path: "a" })] }
-          : {
-              role: "assistant",
-              content: requests.length === 2 ? '{"active_plan":["check result"]}' : "done",
-            };
-      return { message: msg, usage, stats, finish: msg.tool_calls ? "tool_calls" : "stop" };
-    },
-  };
-  const agent = new Agent({ root, goal: "read a", regime: "sac", client });
-  t.after(() => agent.close());
-  assert.equal(await agent.run(), "done");
-  assert.equal(requests[1].effort, "off");
-  assert.ok(requests[2].messages[1].content.includes("check result"));
-  assert.deepEqual(requests[0].messages[0], requests[2].messages[0]);
-  assert.deepEqual(requests[2].sources, ["one"]);
-});
-
-test("normal edit loop escalates after a failing guard, then rolls back by name", async (t) => {
-  const root = tmp(t),
-    pathA = path.join(root, "a");
-  fs.writeFileSync(pathA, "old");
+function script(t, root, responses, options = {}) {
   const requests = [],
-    responses = [
-      { tool_calls: [call("first", "edit", { path: "a", old_text: "old", new_text: "new" })] },
-      { tool_calls: [call("undo", "branch", { action: "rollback", label: "verify" })] },
-      { content: "reverted" },
-    ];
+    clears = [],
+    events = [];
   const client = {
-    async clear() {},
-    async complete(req) {
+    clear: async (id) => clears.push(id),
+    complete: async (req) => {
+      const reply = responses[requests.length];
+      assert.ok(reply, "unexpected extra inference request");
       requests.push(req);
-      return {
-        message: { role: "assistant", content: "", ...responses[requests.length - 1] },
-        finish: requests.length < 3 ? "tool_calls" : "stop",
-        usage,
-        stats,
-      };
+      const message = { role: "assistant", content: "", ...reply };
+      req.onDelta({ content: message.content });
+      return { message, usage, stats, finish: message.tool_calls ? "tool_calls" : "stop" };
     },
   };
-  const a = new Agent({ root, goal: "replace old", verify: "exit 17", client });
-  t.after(() => a.close());
-  assert.equal(await a.run(), "reverted");
+  const agent = new Agent({
+    root,
+    goal: "debug the build",
+    client,
+    onEvent: (e) => events.push(e),
+    ...options,
+  });
+  t.after(() => agent.close());
+  return { agent, requests, clears, events };
+}
+
+test("effort escalates once on complex goals and after actual failures", () => {
+  assert.equal(effort("debug the root cause", false), "high");
+  assert.equal(effort("design the architecture", false), "high");
+  assert.equal(effort("rename x", false), "low");
+  for (const action of ["read", "grep", "find"])
+    assert.equal(effort("debug the build", false, action), "off");
+  for (const action of ["bash", "write", "edit"])
+    assert.equal(effort("debug the build", false, action), "low");
+  assert.equal(effort("rename", true, "read"), "high");
+});
+
+test("SAC accepts a full batch of reads in one turn, preserving evidence without summary inference", async (t) => {
+  const root = tmp(t);
+  fs.writeFileSync(path.join(root, "a"), "export function first() {}");
+  fs.writeFileSync(path.join(root, "b"), "line 1\nexport function second() {}");
+  const { agent, requests } = script(
+    t,
+    root,
+    [
+      { tool_calls: [call("a", "read", { path: "a" }), call("b", "read", { path: "b", start: 2, end: 2 })] },
+      { tool_calls: [call("find", "find", {})] },
+      { content: "done" },
+    ],
+    { regime: "sac" },
+  );
+  assert.equal(await agent.run(), "done");
+  assert.equal(requests.length, 3);
+  assert.deepEqual(
+    requests[1].messages.slice(-2).map((m) => m.tool_call_id),
+    ["a", "b"],
+  );
+  assert.deepEqual(requests[2].messages.slice(0, 2), requests[0].messages.slice(0, 2));
   assert.deepEqual(
     requests.map((r) => r.effort),
-    ["off", "high", "high"],
+    ["high", "off", "off"],
   );
-  assert.equal(requests[1].parent, requests[0].session);
-  assert.equal(requests[2].session, requests[0].session);
-  assert.equal(fs.readFileSync(pathA, "utf8"), "old");
-  assert.ok(a.context.state.dead_ends.some((s) => s.includes("exit 17")));
+  const state = JSON.parse(requests[2].messages[2].content);
+  for (const [file, line, symbol] of [
+    ["a", 1, "first"],
+    ["b", 2, "second"],
+  ]) {
+    const fact = state.verified_facts.find((f) => f.startsWith("read " + file + " "));
+    assert.ok(fact.includes("lines " + line) && fact.includes(symbol));
+    const id = Number(/record_id=(\d+)/.exec(fact)[1]);
+    assert.match(agent.record.recall(id, "", line, line), new RegExp(symbol));
+  }
+  assert.deepEqual(requests[2].sources, [
+    "export function first() {}",
+    "line 1\nexport function second() {}",
+  ]);
 });
 
+test("automatic gate checks the completed multi-file edit exactly once", async (t) => {
+  const root = tmp(t);
+  const { agent, requests, events } = script(
+    t,
+    root,
+    [
+      { tool_calls: [call("a", "write", { path: "a", content: "1" })] },
+      { tool_calls: [call("b", "write", { path: "b", content: "2" })] },
+      { content: "finished" },
+    ],
+    { verify: "echo check >> count && test -f a && test -f b" },
+  );
+  assert.equal(await agent.run(), "finished");
+  assert.deepEqual(
+    requests.map((r) => r.effort),
+    ["high", "low", "low"],
+  );
+  assert.equal(requests[1].parent, requests[0].session);
+  assert.equal(requests[2].session, requests[1].session);
+  assert.equal(fs.readFileSync(path.join(root, "count"), "utf8"), "check\n");
+  assert.deepEqual(agent.context.state.modified_files, ["a", "b"]);
+  assert.equal(agent.branches.length, 0);
+  assert.equal(agent.dirtySinceVerify, false);
+  assert.equal(events.filter((e) => e.delta?.content === "finished").length, 1);
+});
+
+test("explicit exact verification clears dirty state; a compound command cannot bypass the final check", async (t) => {
+  const root = tmp(t);
+  const verify = "echo check >> count";
+  const { agent } = script(
+    t,
+    root,
+    [
+      {
+        tool_calls: [
+          call("w", "write", { path: "f", content: "one" }),
+          call("b", "bash", { command: verify }),
+        ],
+      },
+      { content: "first" },
+      {
+        tool_calls: [
+          call("w2", "write", { path: "f", content: "two" }),
+          call("b2", "bash", { command: verify + " || true" }),
+        ],
+      },
+      { content: "second" },
+    ],
+    { verify },
+  );
+  await agent.run();
+  assert.equal(agent.branches.length, 0);
+  agent.followup("change f again");
+  await agent.run();
+  assert.equal(fs.readFileSync(path.join(root, "count"), "utf8"), "check\n".repeat(3));
+});
+
+test("rejected finals carry evidence, rollback repeated failures and retry from the parent", async (t) => {
+  const root = tmp(t);
+  fs.writeFileSync(path.join(root, "f"), "original");
+  const { agent, requests, clears, events } = script(
+    t,
+    root,
+    [
+      { tool_calls: [call("edit", "write", { path: "f", content: "bad" })] },
+      { content: "premature" },
+      { content: "premature" },
+      { tool_calls: [call("fix", "edit", { path: "f", old_text: "original", new_text: "good" })] },
+      { content: "repaired" },
+    ],
+    { verify: "grep -qx good f" },
+  );
+  agent.sources.add("old", "old");
+  assert.equal(await agent.run(), "repaired");
+  assert.deepEqual(
+    requests.map((r) => r.effort),
+    ["high", "low", "high", "high", "low"],
+  );
+  assert.match(requests[2].messages.at(-1).content, /exit 1; record_id=\d+/);
+  assert.match(requests[3].messages.at(-1).content, /Restored the pre-edit/);
+  assert.equal(requests[3].session, requests[0].session);
+  assert.deepEqual(requests[3].sources, ["old"]);
+  assert.deepEqual(clears, [requests[1].session]);
+  assert.equal(requests[4].parent, requests[0].session);
+  assert.equal(fs.readFileSync(path.join(root, "f"), "utf8"), "good");
+  assert.equal(agent.context.state.dead_ends.length, 2);
+  assert.ok(!events.some((e) => e.delta?.content === "premature"));
+});
 test("nested named rollback restores file types and keeps the archive and original session", async (t) => {
   const root = tmp(t),
     f = path.join(root, "f");
@@ -294,7 +372,9 @@ test("nested named rollback restores file types and keeps the archive and origin
   const a = new Agent({ root, goal: "branch", client: { clear: async () => {} } });
   t.after(() => a.close());
   const initial = a.session;
+  a.sources.add("original", "first");
   await a.branch("checkpoint", "outer");
+  await a.act(call("new", "write", { path: "untracked", content: "scratch" }));
   fs.unlinkSync(f);
   fs.mkdirSync(path.join(f, "new"), { recursive: true });
   fs.writeFileSync(path.join(f, "new", "v"), "nested");
@@ -305,6 +385,9 @@ test("nested named rollback restores file types and keeps the archive and origin
   await a.branch("rollback", "outer");
   assert.equal(fs.readFileSync(f, "utf8"), "first");
   assert.equal(a.session, initial);
+  assert.ok(!fs.existsSync(path.join(root, "untracked")));
+  assert.deepEqual(a.sources.values(), ["first"]);
+  assert.deepEqual(a.context.state.modified_files, []);
   assert.equal(a.record.get(ref).text, "evidence");
   assert.equal(a.branches.length, 0);
 });
@@ -350,7 +433,100 @@ test("SAC stays bounded over long interactive conversations without tool calls",
   for (let i = 0; i < 60; i++) {
     if (i) a.followup("goal " + i);
     await a.run();
-    assert.ok(a.context.messages().length <= 5);
+    assert.ok(a.context.messages().length <= 6);
     assert.ok(a.context.size() < 3500);
   }
+});
+
+test("EoCC keeps two complete exchanges and archives facts outside the working state", async (t) => {
+  const root = tmp(t);
+  const { agent } = script(t, root, [], { regime: "eocc" });
+  const c = agent.context;
+  const pinned = c.messages().slice(0, 2);
+  const turns = Array.from({ length: 15 }, (_, i) => {
+    const file = "source-" + i + ".mjs";
+    const source = agent.record.append("file", "export const value = " + i, { path: file });
+    c.note("verified_facts", file + ":1 value record_id=" + source);
+    c.note("modified_files", file);
+    c.note("record_refs", source);
+    return [
+      { role: "assistant", content: "", tool_calls: [call("r" + i, "read", { path: file })] },
+      { role: "tool", tool_call_id: "r" + i, content: "record_id=" + source },
+    ];
+  });
+  c.note("active_plan", "check all exports");
+  c.note("dead_ends", "initial check failed");
+  c.window.push(...turns);
+  agent.compact();
+  assert.deepEqual(c.messages().slice(0, 2), pinned);
+  assert.deepEqual(c.window, turns.slice(-2));
+  const view = JSON.parse(c.presented);
+  assert.equal(view.verified_facts.length, 12);
+  const archived = JSON.parse(agent.record.get(view.state_record_id).text);
+  assert.deepEqual(archived, c.state);
+  assert.equal(archived.modified_files.length, 15);
+  assert.match(archived.verified_facts[0], /source-0.mjs:1 value record_id=/);
+  assert.equal(agent.record.recall(archived.record_refs[0], "", 1, 1), "1: export const value = 0");
+  agent.followup("update the release note");
+  agent.compact();
+  assert.deepEqual(c.messages().slice(0, 2), pinned);
+  assert.equal(JSON.parse(c.presented).goal, "update the release note");
+  assert.deepEqual(c.state.verified_facts, archived.verified_facts);
+  assert.deepEqual(c.state.dead_ends, archived.dead_ends);
+});
+
+test("a passing pipeline cannot certify its failing component or finish the task", async (t) => {
+  const root = tmp(t),
+    verify = "grep -qx good f";
+  const { agent, requests } = script(
+    t,
+    root,
+    [
+      { tool_calls: [call("bad", "write", { path: "f", content: "bad" })] },
+      { tool_calls: [call("pipeline", "bash", { command: verify + " | tail -1" })] },
+      { content: "premature" },
+      { tool_calls: [call("fix", "write", { path: "f", content: "good" })] },
+      { content: "done" },
+    ],
+    { verify },
+  );
+  assert.equal(await agent.run(), "done");
+  assert.match(requests[2].messages.at(-1).content, /Run exactly "grep -qx good f"/);
+  assert.match(requests[3].messages.at(-1).content, /Completion check failed/);
+  assert.equal(requests[3].effort, "high");
+  assert.equal(agent.dirtySinceVerify, false);
+});
+
+test("a terminal tool action uses the same completion gate as a prose answer", async (t) => {
+  const root = tmp(t);
+  const complete = (answer) => ({ tool_calls: [call("end", "finish", { answer })] });
+  const { agent, requests, events } = script(
+    t,
+    root,
+    [
+      { tool_calls: [call("bad", "write", { path: "f", content: "bad" })] },
+      complete("premature"),
+      { tool_calls: [call("fix", "write", { path: "f", content: "ok" })] },
+      complete("checked"),
+    ],
+    { verify: "grep -qx ok f", regime: "sac" },
+  );
+  assert.equal(await agent.run(), "checked");
+  assert.equal(requests.length, 4);
+  assert.match(requests[2].messages.at(-1).content, /Completion check failed/);
+  assert.deepEqual(agent.context.window.at(-1), [{ role: "assistant", content: "checked" }]);
+  assert.ok(!events.some((e) => e.delta?.content === "premature"));
+});
+
+test("a long pinned request occupies one copy of the compacted prompt", () => {
+  const goal = "Investigate these paths.\n" + Array.from({ length: 400 }, (_, i) => "source-" + i).join("\n");
+  const c = new Context({ goal, map: "", tools, regime: "sac" });
+  c.window.push([{ role: "user", content: "Observed source-2." }]);
+  c.compact();
+  assert.deepEqual(
+    c.messages().filter((m) => m.content.includes(goal)),
+    [{ role: "user", content: goal }],
+  );
+  assert.ok(c.presented.length < goal.length);
+  assert.equal(c.state.goal, goal);
 });
