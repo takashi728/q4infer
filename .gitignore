@@ -1,0 +1,14 @@
+build/
+.venv/
+*.gguf
+*.bin
+*.pt
+*.safetensors
+*.o
+*.a
+*.so
+CMakeUserPresets.json
+.cache/
+__pycache__/
+*.pyc
+compile_commands.json
